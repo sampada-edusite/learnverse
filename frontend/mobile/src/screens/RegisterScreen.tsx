@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
-import { KeyboardAvoidingView, Platform, StyleSheet, Text, View } from 'react-native';
+import { KeyboardAvoidingView, Platform, StyleSheet, View } from 'react-native';
+import { Text } from '../ui/LangText';
 import { Hash, Phone, Smile, UserRound } from 'lucide-react-native';
 import { Colors } from '../theme/colors';
 import { Sticker } from '../components/Sticker';
 import { AppBar, Banner, Button, Card, Chip, FadeIn, Row, Screen, Tabs, TextField, Type } from '../ui';
-import { Student, StudentApi, errorMessage } from '../config/platformApi';
+import { ApiError, Student, StudentApi, errorMessage } from '../config/platformApi';
+
+export const NO_ACCOUNT_MESSAGE = "You don't have an account. Please create an account.";
 
 const CLASSES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const ordinal = (n: number) => `${n}${n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'rd' : 'th'}`;
@@ -12,10 +15,9 @@ const ordinal = (n: number) => `${n}${n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 
 interface RegisterScreenProps {
   onBack: () => void;
   onSubmit: (student: Student) => void;
-  onOpenSettings?: () => void;
 }
 
-export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onBack, onSubmit, onOpenSettings }) => {
+export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onBack, onSubmit }) => {
   const [mode, setMode] = useState<'new' | 'login'>('new');
   const [name, setName] = useState('');
   const [studentClass, setStudentClass] = useState(1);
@@ -24,7 +26,16 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onBack, onSubmit
   const [classCode, setClassCode] = useState('');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState('');
+  // Set when "I have an account" finds no matching student: guide them to create one.
+  const [noAccount, setNoAccount] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const switchMode = (next: 'new' | 'login') => {
+    setMode(next);
+    setErrors({});
+    setServerError('');
+    setNoAccount(false);
+  };
 
   const validate = () => {
     const e: Record<string, string> = {};
@@ -42,6 +53,7 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onBack, onSubmit
 
   const submit = async () => {
     setServerError('');
+    setNoAccount(false);
     if (!validate()) return;
     setBusy(true);
     try {
@@ -53,7 +65,11 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onBack, onSubmit
         : await StudentApi.login({ name: name.trim(), parent_mobile: phone.trim() });
       onSubmit(res.student);
     } catch (e) {
-      setServerError(errorMessage(e));
+      if (mode === 'login' && e instanceof ApiError && e.status === 404) {
+        setNoAccount(true);
+      } else {
+        setServerError(errorMessage(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -68,7 +84,7 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onBack, onSubmit
           <View style={styles.wrap}>
             <Card style={{ gap: 16 }}>
               <Row style={{ justifyContent: 'space-between' }}>
-                <Tabs value={mode} onChange={(k) => { setMode(k as any); setErrors({}); setServerError(''); }}
+                <Tabs value={mode} onChange={(k) => switchMode(k as 'new' | 'login')}
                   tabs={[{ key: 'new', label: 'New learner' }, { key: 'login', label: 'I have an account' }]} />
                 <Sticker name="owl.png" size={48} />
               </Row>
@@ -105,12 +121,15 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onBack, onSubmit
                 </>
               )}
 
+              {noAccount ? (
+                <View style={{ gap: 10 }}>
+                  <Banner tone="warning" text={NO_ACCOUNT_MESSAGE} />
+                  <Button title="Create an account" variant="secondary" full onPress={() => switchMode('new')} />
+                </View>
+              ) : null}
               {serverError ? <Banner tone="danger" text={serverError} /> : null}
 
               <Button title={mode === 'new' ? 'Start learning' : 'Log in'} size="lg" full loading={busy} onPress={submit} />
-              {serverError && onOpenSettings ? (
-                <Button title="Server settings" variant="ghost" size="sm" onPress={onOpenSettings} />
-              ) : null}
             </Card>
           </View>
         </FadeIn>

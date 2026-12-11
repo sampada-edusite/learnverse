@@ -88,6 +88,21 @@ const selectBestVoice = (lang: 'en' | 'mr' = 'en'): any => {
   return cachedVoices.find((v) => v.default) || cachedVoices[0];
 };
 
+/**
+ * The read-aloud request that is currently playing. Exactly one of onEnd / onError is delivered
+ * per request. A request that is cut off (stopSpeech, or a newer speakText) is reported through
+ * onError only - never onEnd - so "when reading finishes" callbacks do not run for speech that
+ * was cut off.
+ */
+let activeRequest: { finish: (how: 'end' | 'error' | 'interrupted', err?: any) => void } | null = null;
+let watchdogId: any = null;
+
+const interruptActiveRequest = () => {
+  const r = activeRequest;
+  activeRequest = null;
+  r?.finish('interrupted');
+};
+
 export const speakText = (
   text: string,
   options?: {
@@ -100,17 +115,41 @@ export const speakText = (
     onError?: (err: any) => void;
   }
 ) => {
+  interruptActiveRequest();
+  if (watchdogId) {
+    clearTimeout(watchdogId);
+    watchdogId = null;
+  }
+
+  let done = false;
+  const request = {
+    finish: (how: 'end' | 'error' | 'interrupted', err?: any) => {
+      if (done) return;
+      done = true;
+      if (activeRequest === request) activeRequest = null;
+      if (watchdogId) {
+        clearTimeout(watchdogId);
+        watchdogId = null;
+      }
+      duckBackgroundMusic(false);
+      activeUtterance = null;
+      if (how === 'end') options?.onEnd?.();
+      else if (how === 'interrupted') options?.onError?.({ error: 'interrupted' });
+      else if (options?.onError) options.onError(err);
+      else options?.onEnd?.(); // speech failed: carry on as if it had been read
+    },
+  };
+  activeRequest = request;
+
   if (isMutedGlobal) {
-    if (options?.onEnd) options.onEnd();
+    request.finish('end');
     return;
   }
 
   if (!isSpeechSupported()) {
     // Graceful fallback for non-web environments
     if (options?.onStart) options.onStart();
-    setTimeout(() => {
-      if (options?.onEnd) options.onEnd();
-    }, 1200);
+    setTimeout(() => request.finish('end'), 1200);
     return;
   }
 
@@ -126,6 +165,8 @@ export const speakText = (
 
     // Safety timeout: prevents Chromium issue #63882 where cancel immediately before speak drops utterance
     cancelTimeoutId = setTimeout(() => {
+      cancelTimeoutId = null;
+      if (done) return;
       try {
         // Resume synthesis if paused/suspended
         if (window.speechSynthesis.paused) {
@@ -147,42 +188,59 @@ export const speakText = (
           utterance.lang = fallbackLang;
         }
 
+        // Chrome sometimes never fires onstart/onend (no voice for the language, or long
+        // utterances). Without this the next step - e.g. opening the microphone - would never
+        // happen. It only finishes the request once the browser has really stopped talking.
+        const startedAt = Date.now();
+        let started = false;
+        const poll = () => {
+          watchdogId = setTimeout(() => {
+            if (done) return;
+            let busy = true;
+            try {
+              busy = window.speechSynthesis.speaking || window.speechSynthesis.pending;
+            } catch {}
+            const waited = Date.now() - startedAt;
+            // Finished talking without onend, never started, or stuck far too long.
+            if ((started && !busy) || (!started && waited > 6000) || waited > 90000) {
+              request.finish('end'); // mark done first so the cancel below is not an "interruption"
+              if (busy) {
+                try { window.speechSynthesis.cancel(); } catch {}
+              }
+              return;
+            }
+            poll();
+          }, 700);
+        };
+        poll();
+
         utterance.onstart = () => {
+          if (done) return;
+          started = true;
           duckBackgroundMusic(true); // Lower BGM during speech
           if (options?.onStart) options.onStart();
         };
 
-        const cleanupAndFinish = () => {
-          duckBackgroundMusic(false); // Restore BGM volume
-          activeUtterance = null;
-          if (options?.onEnd) options.onEnd();
-        };
+        utterance.onend = () => request.finish('end');
 
-        utterance.onend = () => {
-          cleanupAndFinish();
-        };
-
-        utterance.onerror = (e) => {
-          console.warn('SpeechSynthesis utterance error:', e);
-          duckBackgroundMusic(false);
-          activeUtterance = null;
-          if (options?.onError) options.onError(e);
-          else if (options?.onEnd) options.onEnd();
+        utterance.onerror = (e: any) => {
+          if (e?.error === 'interrupted' || e?.error === 'canceled') {
+            request.finish('interrupted');
+            return;
+          }
+          console.warn('SpeechSynthesis utterance error:', e?.error || e);
+          request.finish('error', e);
         };
 
         window.speechSynthesis.speak(utterance);
       } catch (err) {
         console.warn('Failed to speak utterance:', err);
-        duckBackgroundMusic(false);
-        activeUtterance = null;
-        if (options?.onEnd) options.onEnd();
+        request.finish('error', err);
       }
     }, 45);
   } catch (e) {
     console.warn('SpeechSynthesis error:', e);
-    duckBackgroundMusic(false);
-    activeUtterance = null;
-    if (options?.onEnd) options.onEnd();
+    request.finish('error', e);
   }
 };
 
@@ -193,6 +251,7 @@ export const stopSpeech = () => {
     clearTimeout(cancelTimeoutId);
     cancelTimeoutId = null;
   }
+  interruptActiveRequest();
   if (Platform.OS === 'web' && typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();

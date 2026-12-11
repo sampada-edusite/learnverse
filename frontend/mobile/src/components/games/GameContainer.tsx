@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
   TouchableOpacity,
   SafeAreaView,
@@ -9,6 +8,7 @@ import {
   Modal,
   Animated,
 } from 'react-native';
+import { Text } from '../../ui/LangText';
 import {
   ArrowLeft,
   HelpCircle,

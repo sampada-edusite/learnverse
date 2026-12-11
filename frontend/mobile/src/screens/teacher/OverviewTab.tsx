@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Pressable, Share, StyleSheet, Text, View } from 'react-native';
+import { Pressable, Share, StyleSheet, View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Activity, Gamepad2, Target, Users } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import { Radius, SubjectTheme } from '../../theme/tokens';

@@ -1,11 +1,11 @@
 import React, { useEffect, useRef } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
   TouchableOpacity,
   Animated,
 } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { CheckCircle2, RotateCcw, ArrowRight, Sparkles, Heart } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import { useReducedMotion } from '../../hooks/useReducedMotion';

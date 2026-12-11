@@ -145,9 +145,9 @@ export default function App() {
   if (!ready) {
     content = <LoadingState label="Opening LearnVerse…" />;
   } else if (route.name === 'welcome') {
-    content = <WelcomeScreen onStart={() => push({ name: 'register' })} onOpenSettings={openSettings} onTeacher={() => push({ name: 'teacherAuth' })} />;
+    content = <WelcomeScreen onStart={() => push({ name: 'register' })} onTeacher={() => push({ name: 'teacherAuth' })} />;
   } else if (route.name === 'register') {
-    content = <RegisterScreen onBack={pop} onSubmit={studentSignedIn} onOpenSettings={openSettings} />;
+    content = <RegisterScreen onBack={pop} onSubmit={studentSignedIn} />;
   } else if (route.name === 'teacherAuth') {
     content = <TeacherAuthScreen onBack={pop} onAuthenticated={teacherSignedIn} onOpenSettings={openSettings} />;
   } else if (route.name === 'teacher' && session?.role === 'teacher') {
@@ -194,7 +194,7 @@ export default function App() {
 
   if (ready && !content) {
     // Route requires a session we no longer have.
-    content = <WelcomeScreen onStart={() => reset({ name: 'register' })} onOpenSettings={openSettings} onTeacher={() => reset({ name: 'teacherAuth' })} />;
+    content = <WelcomeScreen onStart={() => reset({ name: 'register' })} onTeacher={() => reset({ name: 'teacherAuth' })} />;
   }
 
   return (

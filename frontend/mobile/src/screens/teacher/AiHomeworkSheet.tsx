@@ -4,7 +4,8 @@
  * engine "ml-bank" picks questions from the chapter's checked question bank using the learner model.
  */
 import React, { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Sparkles, Trash2 } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import { Radius, SubjectTheme } from '../../theme/tokens';

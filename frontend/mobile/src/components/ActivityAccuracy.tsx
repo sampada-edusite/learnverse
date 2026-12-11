@@ -4,7 +4,8 @@
  * Teacher's student report.
  */
 import React, { useState } from 'react';
-import { Text, View } from 'react-native';
+import { View } from 'react-native';
+import { Text } from '../ui/LangText';
 import { Colors } from '../theme/colors';
 import { Card, Chip, Pill, ProgressBar, Row, Type } from '../ui';
 import { ActivityResult, Performance } from '../config/platformApi';

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import { View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Plus, Trash2 } from 'lucide-react-native';
 import { SubjectTheme } from '../../theme/tokens';
 import {

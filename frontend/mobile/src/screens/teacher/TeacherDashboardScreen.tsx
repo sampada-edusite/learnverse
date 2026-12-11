@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import { View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { LogOut, Server } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import { ErrorState, FadeIn, IconButton, LoadingState, Row, Screen, Tabs, Type } from '../../ui';

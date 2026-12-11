@@ -1,13 +1,13 @@
 import React, { useEffect, useRef } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
   TouchableOpacity,
   Animated,
   SafeAreaView,
   ScrollView,
 } from 'react-native';
+import { Text } from '../../ui/LangText';
 import Svg, { Circle, Path, Defs, LinearGradient, Stop } from 'react-native-svg';
 import {
   Star,

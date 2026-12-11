@@ -1,11 +1,11 @@
 import React, { useRef, useEffect } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
   TouchableOpacity,
   Animated,
 } from 'react-native';
+import { Text } from '../../ui/LangText';
 import {
   Gamepad2,
   Lock,

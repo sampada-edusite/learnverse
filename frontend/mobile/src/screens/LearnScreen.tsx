@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import {
   View,
-  Text,
   TouchableOpacity,
   StyleSheet,
   SafeAreaView,
@@ -10,6 +9,7 @@ import {
   Platform,
   Modal,
 } from 'react-native';
+import { Text } from '../ui/LangText';
 import { WebView } from 'react-native-webview';
 import { Colors } from '../theme/colors';
 import { Sticker } from '../components/Sticker';

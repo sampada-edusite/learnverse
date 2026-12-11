@@ -15,13 +15,12 @@ import {
   ScrollView,
   StyleProp,
   StyleSheet,
-  Text,
-  TextInput,
   TextInputProps,
   View,
   ViewStyle,
   useWindowDimensions,
 } from 'react-native';
+import { Text, TextInput } from './LangText';
 import { ArrowLeft, RefreshCw } from 'lucide-react-native';
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { Colors } from '../theme/colors';

@@ -2,13 +2,12 @@ import React, { useState, useEffect } from 'react';
 import {
   Modal,
   View,
-  Text,
-  TextInput,
   TouchableOpacity,
   StyleSheet,
   ActivityIndicator,
   Alert,
 } from 'react-native';
+import { Text, TextInput } from '../ui/LangText';
 import { getApiUrl, setApiUrl } from '../config/api';
 import { Colors } from '../theme/colors';
 import { Server, CheckCircle, RefreshCw, X } from 'lucide-react-native';

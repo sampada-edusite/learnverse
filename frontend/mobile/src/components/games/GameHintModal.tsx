@@ -1,11 +1,11 @@
 import React from 'react';
 import {
   View,
-  Text,
   TouchableOpacity,
   StyleSheet,
   TouchableWithoutFeedback,
 } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Lightbulb, X, Sparkles } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 

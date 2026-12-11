@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
   TouchableOpacity,
   Animated,
   Dimensions,
 } from 'react-native';
+import { Text } from '../../../ui/LangText';
 import { Volume2, Sparkles } from 'lucide-react-native';
 import { GameChallenge, GameOption } from '../types';
 import { Colors } from '../../../theme/colors';

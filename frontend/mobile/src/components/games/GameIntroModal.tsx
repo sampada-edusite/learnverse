@@ -1,12 +1,12 @@
 import React from 'react';
 import {
   View,
-  Text,
   TouchableOpacity,
   StyleSheet,
   ScrollView,
   SafeAreaView,
 } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Play, Sparkles, X, Check, Award, ArrowLeft } from 'lucide-react-native';
 import { GameDefinition } from './types';
 import { Colors } from '../../theme/colors';

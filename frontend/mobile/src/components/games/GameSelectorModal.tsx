@@ -1,13 +1,13 @@
 import React from 'react';
 import {
   View,
-  Text,
   Modal,
   TouchableOpacity,
   StyleSheet,
   ScrollView,
   SafeAreaView,
 } from 'react-native';
+import { Text } from '../../ui/LangText';
 import {
   Gamepad2,
   X,

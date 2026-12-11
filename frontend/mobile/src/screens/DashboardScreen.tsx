@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { Text } from '../ui/LangText';
 import { ArrowRight, ClipboardList, Flame, Gamepad2, LogOut, Server, Target, Trophy, X } from 'lucide-react-native';
 import { Colors } from '../theme/colors';
 import { Radius, Shadow, SubjectTheme } from '../theme/tokens';

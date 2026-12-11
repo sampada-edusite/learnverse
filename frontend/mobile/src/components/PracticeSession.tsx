@@ -1,8 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
-  Text,
-  TextInput,
   TouchableOpacity,
   StyleSheet,
   ActivityIndicator,
@@ -10,6 +8,7 @@ import {
   Platform,
   Animated,
 } from 'react-native';
+import { Text, TextInput } from '../ui/LangText';
 import { WebView } from 'react-native-webview';
 import { Colors } from '../theme/colors';
 import {
@@ -26,9 +25,8 @@ import { getGameForLesson } from './games/mockGameData';
 import { CartoonStudentBuddy } from './games/CartoonStudentBuddy';
 import { useReducedMotion } from '../hooks/useReducedMotion';
 import { Unit1WorkbookPractice } from './practice/Unit1WorkbookPractice';
-import { VoiceMicButton, VoiceStatus, useVoiceInput } from './VoiceInput';
 import { ResumeApi } from '../config/platformApi';
-import { matchSpokenOption } from '../utils/voiceCommands';
+import { speakText, stopSpeech } from '../utils/speechHelper';
 import {
   BookOpen,
   CheckCircle2,
@@ -38,8 +36,6 @@ import {
   ArrowRight,
   RotateCcw,
   Award,
-  Mic,
-  MicOff,
   Volume2,
   Check,
   Tv,
@@ -161,23 +157,6 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [showHint, setShowHint] = useState<boolean>(false);
-  // Real speech-to-text for answers (English Unit 1).
-  // Multiple-choice questions: a spoken option ("seven", "the second one", "option B") selects that card.
-  const mcqOptionsRef = useRef<string[] | null>(null);
-  const [heardText, setHeardText] = useState('');
-  const voice = useVoiceInput({
-    lang: 'en',
-    onText: (text, isFinal) => {
-      const opts = mcqOptionsRef.current;
-      if (!opts) { setStudentAnswer(text); return; }
-      setHeardText(text);
-      if (!isFinal) return;
-      const cleaned = opts.map((o) => o.replace(/^\s*\(?[A-Da-d1-4]\)?[\.\-\:\)]\s*/, '').trim());
-      const match = matchSpokenOption(text, cleaned);
-      if (match) setStudentAnswer(match);
-    },
-  });
-  const isListening = voice.active;
   const [error, setError] = useState<string>('');
   const [videoModalVisible, setVideoModalVisible] = useState<boolean>(false);
   const [gameModalVisible, setGameModalVisible] = useState<boolean>(false);
@@ -204,12 +183,21 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
     }
   };
 
+  // Text-to-speech only: reads the question aloud. It never listens (the mic button does that).
   const handleQuestionAudioPress = () => {
+    const question = activity?.question;
+    if (!question) return;
+    const opts = question.options?.length ? ` ${question.options.join(', ')}.` : '';
     setIsPlayingQuestionAudio(true);
-    setTimeout(() => {
-      setIsPlayingQuestionAudio(false);
-    }, 1400);
+    speakText(`${question.question}${opts}`, {
+      lang: 'en',
+      onStart: () => setIsPlayingQuestionAudio(true),
+      onEnd: () => setIsPlayingQuestionAudio(false),
+      onError: () => setIsPlayingQuestionAudio(false),
+    });
   };
+
+  useEffect(() => () => stopSpeech(), []);
 
   useEffect(() => {
     // Check initial unlock state from persistent storage
@@ -250,8 +238,8 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
     setLastResult(null);
     setStudentAnswer('');
     setShowHint(false);
-    setHeardText('');
-    voice.stop();
+    stopSpeech();
+    setIsPlayingQuestionAudio(false);
 
     // After 3 questions in a practice session, complete the practice test session
     if (excludes.length >= 3) {
@@ -306,11 +294,8 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
     }
   }, [answeredIds, submittedCount, correctSubmissionsCount]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleMicClick = () => voice.toggle();
-
   const handleSubmit = async () => {
     if (!studentAnswer.trim() || !activity?.question) return;
-    voice.stop();
 
     const currentQId = activity.question.question_id;
     const updatedExcludes = [...answeredIds, currentQId];
@@ -350,9 +335,7 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
   };
 
   const q = activity?.question;
-  const isVoiceAnswer = q?.question_type === 'Voice Answer';
   const isMCQ = q?.question_type === 'Multiple Choice' && q?.options && q.options.length > 0;
-  mcqOptionsRef.current = isMCQ ? (q!.options as string[]) : null;
 
   const currentSolvingVideo = q
     ? QUESTION_SOLVING_VIDEOS[q.question_id] || {
@@ -684,64 +667,10 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
             </View>
           )}
 
-          {/* Voice Answer UI */}
-          {isVoiceAnswer ? (
-            <View style={styles.voiceContainer}>
-              <VoiceMicButton voice={voice} size={76} disabled={isSubmitting} />
-
-              <Text style={styles.micStatusText}>
-                {isListening ? '🎙️ Listening to your voice...' : 'Tap Mic & Speak your answer aloud'}
-              </Text>
-              <View style={{ alignSelf: 'stretch' }}>
-                <VoiceStatus voice={voice} allowLanguageSwitch={false} />
-              </View>
-
-              {studentAnswer || isListening ? (
-                <View style={styles.recognizedBox}>
-                  <Text style={styles.recognizedLabel}>Recognized (you can edit it):</Text>
-                  <TextInput
-                    value={studentAnswer}
-                    onChangeText={setStudentAnswer}
-                    placeholder="Your words appear here..."
-                    placeholderTextColor={Colors.textMuted}
-                    style={styles.recognizedInput}
-                    accessibilityLabel="Recognized answer, editable"
-                  />
-                </View>
-              ) : null}
-
-              <TouchableOpacity
-                onPress={handleSubmit}
-                disabled={isSubmitting || !studentAnswer.trim()}
-                style={[
-                  styles.submitActionBtn,
-                  (isSubmitting || !studentAnswer.trim()) && styles.disabledBtn,
-                ]}
-                activeOpacity={0.85}
-              >
-                {isSubmitting ? (
-                  <ActivityIndicator size="small" color="#ffffff" />
-                ) : (
-                  <>
-                    <Volume2 size={20} color="#ffffff" />
-                    <Text style={styles.submitActionText}>Submit Voice Answer</Text>
-                  </>
-                )}
-              </TouchableOpacity>
-            </View>
-          ) : isMCQ ? (
+          {isMCQ ? (
             /* Multiple Choice UI with Large Rounded Answer Cards */
             <View style={styles.mcqContainer}>
               <Text style={styles.selectLabel}>Select one option:</Text>
-              <View style={styles.voiceRow}>
-                <VoiceMicButton voice={voice} size={46} disabled={isSubmitting} />
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.recognizedLabel}>Or say your answer (e.g. the word, or "the second one")</Text>
-                  {heardText ? <Text style={styles.recognizedLabel}>I heard: “{heardText}”{studentAnswer ? ` → ${studentAnswer}` : ''}</Text> : null}
-                  <VoiceStatus voice={voice} allowLanguageSwitch={false} />
-                </View>
-              </View>
-
               <View style={styles.mcqGrid}>
                 {q.options!.map((option, idx) => {
                   const cleanedOpt = option.replace(/^\s*\(?[A-Da-d1-4]\)?[\.\-\:\)]\s*/, '').trim();
@@ -819,21 +748,15 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
               </TouchableOpacity>
             </View>
           ) : (
-            /* Short Answer Text Input UI */
+            /* Short Answer & Voice Answer questions: typed text answer */
             <View style={styles.textInputContainer}>
-              <View>
-                <View style={styles.voiceRow}>
-                  <TextInput
-                    value={studentAnswer}
-                    onChangeText={setStudentAnswer}
-                    placeholder="Type or say your answer..."
-                    placeholderTextColor={Colors.textMuted}
-                    style={[styles.textInput, { flex: 1 }]}
-                  />
-                  <VoiceMicButton voice={voice} size={50} disabled={isSubmitting} />
-                </View>
-                <VoiceStatus voice={voice} allowLanguageSwitch={false} idleHint="Tap the mic to speak, then check or edit your answer." />
-              </View>
+              <TextInput
+                value={studentAnswer}
+                onChangeText={setStudentAnswer}
+                placeholder="Type your answer..."
+                placeholderTextColor={Colors.textMuted}
+                style={styles.textInput}
+              />
 
               <TouchableOpacity
                 onPress={handleSubmit}
@@ -1281,11 +1204,6 @@ const styles = StyleSheet.create({
     color: '#78350F',
     lineHeight: 20,
   },
-  voiceContainer: {
-    alignItems: 'center',
-    paddingVertical: 12,
-    gap: 12,
-  },
   micBtn: {
     width: 76,
     height: 76,
@@ -1304,50 +1222,6 @@ const styles = StyleSheet.create({
   micBtnListening: {
     backgroundColor: '#E11D48',
     borderColor: '#FFE4E6',
-  },
-  micStatusText: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: '#1E293B',
-  },
-  recognizedBox: {
-    width: '100%',
-    backgroundColor: '#F3E8FF',
-    padding: 12,
-    borderRadius: 18,
-    alignItems: 'center',
-    borderWidth: 1.5,
-    borderColor: '#E9D5FF',
-  },
-  recognizedText: {
-    fontSize: 15,
-    fontWeight: '900',
-    color: '#582C84',
-  },
-  recognizedLabel: {
-    fontSize: 12,
-    fontWeight: '800',
-    color: Colors.textMuted,
-    alignSelf: 'flex-start',
-    marginBottom: 6,
-  },
-  recognizedInput: {
-    alignSelf: 'stretch',
-    fontSize: 17,
-    fontWeight: '900',
-    color: Colors.primaryDark,
-    backgroundColor: '#FFFFFF',
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderWidth: 1.5,
-    borderColor: Colors.inputBorder,
-    textAlign: 'center',
-  },
-  voiceRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
   },
   mcqContainer: {
     gap: 10,

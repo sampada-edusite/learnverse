@@ -1,27 +1,25 @@
 import React from 'react';
 import {
   View,
-  Text,
   TouchableOpacity,
   StyleSheet,
   SafeAreaView,
   ScrollView,
   useWindowDimensions,
 } from 'react-native';
+import { Text } from '../ui/LangText';
 import { Colors } from '../theme/colors';
 import { Sticker } from '../components/Sticker';
 import { FloatingBubbles, GradientFill, PopIn } from '../ui';
-import { Sparkles, ArrowRight, Server, GraduationCap } from 'lucide-react-native';
+import { Sparkles, ArrowRight, GraduationCap } from 'lucide-react-native';
 
 interface WelcomeScreenProps {
   onStart: () => void;
-  onOpenSettings: () => void;
   onTeacher?: () => void;
 }
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onStart,
-  onOpenSettings,
   onTeacher,
 }) => {
   const { width, height } = useWindowDimensions();
@@ -36,16 +34,12 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       <Sticker name="owl.png" size={54} style={styles.stickerBottomRight} />
 
       <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
-        {/* Top bar with API Server settings shortcut */}
+        {/* Top bar (students never see server settings; the backend URL is configured for them) */}
         <View style={styles.topBar}>
           <View style={styles.badge}>
             <Sparkles size={16} color={Colors.primary} />
             <Text style={styles.badgeText}>Learning is fun</Text>
           </View>
-
-          <TouchableOpacity onPress={onOpenSettings} style={styles.settingsBtn}>
-            <Server size={18} color={Colors.primary} />
-          </TouchableOpacity>
         </View>
 
         {/* Title Section */}
@@ -172,21 +166,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '800',
     color: Colors.primary,
-  },
-  settingsBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: Colors.card,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: Colors.cardBorder,
-    shadowColor: Colors.shadowColor,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    elevation: 2,
   },
   header: {
     alignItems: 'center',

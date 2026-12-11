@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Pencil, Plus, Sparkles, Trash2 } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import { Radius, SubjectTheme } from '../../theme/tokens';

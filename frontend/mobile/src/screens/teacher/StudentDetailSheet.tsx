@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import { View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { SubjectTheme } from '../../theme/tokens';
 import {
   Avatar, ErrorState, LoadingState, Pill, ProgressBar, Row, SectionHeader, Sheet, StatTile, Stars, StatusPill, Type,

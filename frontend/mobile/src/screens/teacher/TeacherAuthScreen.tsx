@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { KeyboardAvoidingView, Platform, Text, View } from 'react-native';
+import { KeyboardAvoidingView, Platform, View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { KeyRound, Phone, School, UserRound } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import { AppBar, Banner, Button, Card, FadeIn, Screen, Tabs, TextField, Type } from '../../ui';

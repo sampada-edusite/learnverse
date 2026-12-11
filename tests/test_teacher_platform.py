@@ -214,7 +214,9 @@ class TestStudentAccounts(unittest.TestCase):
         self.assertEqual(again.json()["student"]["student_id"], sid)
         self.assertEqual(client.post("/students/login", json={"name": "Om", "parent_mobile": mobile})
                          .json()["student"]["student_id"], sid)
-        self.assertEqual(client.post("/students/login", json={"name": "Nobody", "parent_mobile": mobile}).status_code, 404)
+        missing = client.post("/students/login", json={"name": "Nobody", "parent_mobile": mobile})
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["detail"], "You don't have an account. Please create an account.")
         self.assertEqual(client.post("/students/register", json={"name": "Om", "student_class": 2,
                                                                  "parent_mobile": mobile,
                                                                  "class_code": "ZZZZZZ"}).status_code, 404)

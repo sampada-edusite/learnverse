@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
   TouchableOpacity,
   Animated,
   Platform,
   Dimensions,
 } from 'react-native';
+import { Text } from '../../../ui/LangText';
 import Svg, {
   Path,
   Rect,

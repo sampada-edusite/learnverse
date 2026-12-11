@@ -1,5 +1,6 @@
 import React from 'react';
-import { View, StyleSheet, StyleProp, ViewStyle, Text } from 'react-native';
+import { View, StyleSheet, StyleProp, ViewStyle } from 'react-native';
+import { Text } from '../ui/LangText';
 import Svg, {
   Circle,
   Path,

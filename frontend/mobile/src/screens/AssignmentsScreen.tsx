@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import { View } from 'react-native';
+import { Text } from '../ui/LangText';
 import { ArrowRight } from 'lucide-react-native';
 import { Colors } from '../theme/colors';
 import { StatusTheme } from '../theme/tokens';

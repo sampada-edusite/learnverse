@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
+import { Text } from '../ui/LangText';
 import { Lock } from 'lucide-react-native';
 import { Radius } from '../theme/tokens';
 import {

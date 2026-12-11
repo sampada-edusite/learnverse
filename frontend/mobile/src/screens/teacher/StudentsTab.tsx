@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, Platform, Text, View } from 'react-native';
+import { Alert, Platform, View } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Pencil, Search, Trash2, UserPlus } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import {

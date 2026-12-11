@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
-import { View, Text, StyleSheet, Animated } from 'react-native';
+import { View, StyleSheet, Animated } from 'react-native';
+import { Text } from '../../ui/LangText';
 import { Star, Sparkles, Check, Flag } from 'lucide-react-native';
 import { Colors } from '../../theme/colors';
 import { useReducedMotion } from '../../hooks/useReducedMotion';

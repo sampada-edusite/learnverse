@@ -82,7 +82,7 @@ def login(body: StudentLogin):
         raise HTTPException(status_code=exc.status, detail=str(exc))
     row = services.find_student(name, mobile)
     if not row:
-        raise HTTPException(status_code=404, detail="We couldn't find you. Check the name and parent's mobile number.")
+        raise HTTPException(status_code=404, detail="You don't have an account. Please create an account.")
     return {"student": services.public_student(row)}
 
 

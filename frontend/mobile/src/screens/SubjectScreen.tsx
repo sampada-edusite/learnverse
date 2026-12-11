@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
+import { Text } from '../ui/LangText';
 import { BookOpenCheck, Gamepad2 } from 'lucide-react-native';
 import { Colors } from '../theme/colors';
 import { Radius, SubjectTheme } from '../theme/tokens';
