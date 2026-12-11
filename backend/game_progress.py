@@ -23,9 +23,16 @@ def _row_to_record(row):
 
 
 def save_game_attempt(student_id, game_id, lesson_id=None, score=0, stars=1, completed_challenges=0,
-                      total_challenges=0, is_completed=True, details=None, record_mastery=False, level=1):
+                      total_challenges=0, is_completed=True, details=None, record_mastery=False, level=1,
+                      client_ref=None):
     """Save a game result. Challenges that reference curriculum questions are appended to the
     attempts table (never overwriting earlier attempts) when record_mastery is True."""
+    if client_ref:  # the same round sent again (retry / offline outbox): return what was saved
+        saved = fetch_dicts("SELECT * FROM game_attempts WHERE client_ref = ?", (client_ref,))
+        if saved:
+            record = _row_to_record(saved[0])
+            record["mastery_attempts_recorded"] = 0
+            return record
     created_at = now_utc()
     connection = get_connection()
     mastery_recorded = 0
@@ -34,12 +41,12 @@ def save_game_attempt(student_id, game_id, lesson_id=None, score=0, stars=1, com
         cursor.execute(
             """
             INSERT INTO game_attempts (student_id, game_id, lesson_id, level, score, stars, completed_challenges,
-                                       total_challenges, is_completed, details, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       total_challenges, is_completed, details, created_at, client_ref)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (student_id, game_id, lesson_id, level, score, stars, completed_challenges, total_challenges,
              1 if is_completed else 0, json.dumps(details, ensure_ascii=False) if details is not None else None,
-             created_at),
+             created_at, client_ref),
         )
         attempt_id = cursor.lastrowid
         if record_mastery and details:

@@ -2,7 +2,7 @@
  * Typed client for the LearnVerse platform API (students, teachers, games, quizzes).
  * All calls go to the configured backend (see ServerSettingsModal / config/api.ts).
  */
-import { getApiUrl } from './api';
+import { getApiUrl, newClientRef } from './api';
 
 export class ApiError extends Error {
   status: number;
@@ -19,39 +19,54 @@ export async function apiRequest<T = any>(
   path: string,
   opts: { method?: string; body?: any; token?: string | null; timeoutMs?: number } = {}
 ): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 12000);
-  let res: Response;
-  try {
-    res = await fetch(`${getApiUrl()}${path}`, {
-      method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
-      headers: {
-        'Content-Type': 'application/json',
-        ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
-      },
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-      signal: controller.signal,
-    });
-  } catch (e) {
-    throw new ApiError(NETWORK_MESSAGE, 0);
-  } finally {
-    clearTimeout(timer);
+  const method = opts.method || (opts.body !== undefined ? 'POST' : 'GET');
+  // Reads are retried once when the network or a waking server fails; writes are not (they are not
+  // always idempotent; answer / quiz / game writes carry a client_ref instead).
+  const retries = method === 'GET' ? 1 : 0;
+  for (let attempt = 0; ; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 20000);
+    let res: Response | null = null;
+    try {
+      res = await fetch(`${getApiUrl()}${path}`, {
+        method,
+        headers: {
+          // Only send Content-Type with a body: a plain GET then needs no extra CORS preflight round trip.
+          ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+        },
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: controller.signal,
+      });
+    } catch (e) {
+      res = null;
+    } finally {
+      clearTimeout(timer);
+    }
+    const gatewayError = res !== null && (res.status === 502 || res.status === 503 || res.status === 504);
+    if ((res === null || gatewayError) && attempt < retries) {
+      await new Promise((r) => setTimeout(r, 800));
+      continue;
+    }
+    if (res === null) throw new ApiError(NETWORK_MESSAGE, 0);
+    let data: any = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      let msg = `Request failed (HTTP ${res.status})`;
+      const detail = data?.detail;
+      if (typeof detail === 'string') msg = detail;
+      else if (Array.isArray(detail) && detail[0]?.msg) msg = String(detail[0].msg).replace(/^Value error, /, '');
+      throw new ApiError(msg, res.status);
+    }
+    return data as T;
   }
-  let data: any = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  if (!res.ok) {
-    let msg = `Request failed (HTTP ${res.status})`;
-    const detail = data?.detail;
-    if (typeof detail === 'string') msg = detail;
-    else if (Array.isArray(detail) && detail[0]?.msg) msg = String(detail[0].msg).replace(/^Value error, /, '');
-    throw new ApiError(msg, res.status);
-  }
-  return data as T;
 }
+
+const quizRefs = new Map<string, string>();
 
 export const errorMessage = (e: any) => (e instanceof ApiError ? e.message : e?.message || 'Something went wrong.');
 
@@ -281,9 +296,17 @@ export const StudentApi = {
   assignments: (id: string) =>
     apiRequest<{ assignments: Assignment[]; pending: number }>(`/students/${encodeURIComponent(id)}/assignments`),
   quiz: (id: string, quizId: number) => apiRequest<Quiz>(`/students/${encodeURIComponent(id)}/quizzes/${quizId}`),
-  submitQuiz: (id: string, quizId: number, answers: Record<string, string>) =>
-    apiRequest<{ score: number; max_score: number; percentage: number; results: any[] }>(
-      `/students/${encodeURIComponent(id)}/quizzes/${quizId}/submit`, { body: { answers } }),
+  submitQuiz: async (id: string, quizId: number, answers: Record<string, string>) => {
+    // Pressing Submit again after a failed request re-uses the same client_ref, so the server saves
+    // (and rewards) the quiz only once even if the first request did reach it.
+    const key = `${id}|${quizId}|${JSON.stringify(answers)}`;
+    const client_ref = quizRefs.get(key) || newClientRef();
+    quizRefs.set(key, client_ref);
+    const res = await apiRequest<{ score: number; max_score: number; percentage: number; results: any[] }>(
+      `/students/${encodeURIComponent(id)}/quizzes/${quizId}/submit`, { body: { answers, client_ref } });
+    quizRefs.delete(key);
+    return res;
+  },
   dashboard: (id: string) => apiRequest<any>(`/dashboard-summary/${encodeURIComponent(id)}`),
 };
 

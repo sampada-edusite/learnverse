@@ -98,12 +98,15 @@ def catalog(teacher=Depends(current_teacher)):
 @router.get("/students")
 def list_students(teacher=Depends(current_teacher)):
     rows = services.teacher_students_rows(teacher["teacher_id"])
+    ids = [r["student_id"] for r in rows]
+    by_student, by_id = services.student_teacher_lookup(ids, [r.get("teacher_id") for r in rows])
+    summaries = services.student_summaries(ids, teacher["teacher_id"])
     out = []
     for r in rows:
-        item = services.public_student(r)
+        item = services.public_student(r, by_student, by_id)
         item["parent_mobile"] = r["parent_mobile"]
         item["roll_no"] = r.get("roll_no")
-        item["summary"] = services.student_summary(r["student_id"])
+        item["summary"] = summaries[r["student_id"]]
         out.append(item)
     return {"students": out, "class_code": teacher["class_code"]}
 
@@ -174,7 +177,10 @@ def student_progress(student_id: str, teacher=Depends(current_teacher)):
     row = own_student(teacher, student_id)
     from weak_concept_detector import get_weak_concepts
     from game_progress import get_game_attempts
-    lessons = {s: services.lesson_progress(student_id, s) for s in ("English", "Mathematics", "Marathi")}
+    lessons = {s: [] for s in ("English", "Mathematics", "Marathi")}
+    for lesson in services.lesson_progress(student_id):
+        if lesson["subject"] in lessons:
+            lessons[lesson["subject"]].append(lesson)
     quiz_results = fetch_dicts(
         "SELECT s.quiz_id, q.title, s.score, s.max_score, s.submitted_at FROM quiz_submissions s "
         "JOIN quizzes q ON q.quiz_id = s.quiz_id WHERE s.student_id = ? AND q.teacher_id = ? "
@@ -188,9 +194,9 @@ def student_progress(student_id: str, teacher=Depends(current_teacher)):
     student["parent_mobile"] = row["parent_mobile"]
     return {
         "student": student,
-        "summary": services.student_summary(student_id),
+        "summary": services.student_summary(student_id, teacher["teacher_id"]),
         "streak_days": services.streak_days(student_id),
-        "subjects": services.subject_breakdown(student_id),
+        "subjects": services.subject_breakdown(student_id, lessons),
         "lessons": lessons,
         "weak_concepts": get_weak_concepts(student_id)[:10],
         "games": [g for g in games_engine.catalog(student_id) if g["total_stars"] > 0],
@@ -227,18 +233,27 @@ def _validate_ref(teacher, kind, ref_id):
 def list_assignments(teacher=Depends(current_teacher)):
     rows = fetch_dicts("SELECT * FROM assignments WHERE teacher_id = ? ORDER BY created_at DESC",
                        (teacher["teacher_id"],))
+    targets_by = {}
+    if rows:
+        ids = [a["assignment_id"] for a in rows]
+        for aid, sid in fetch_all("SELECT assignment_id, student_id FROM assignment_targets WHERE assignment_id IN "
+                                  f"({','.join('?' * len(ids))})", ids):
+            targets_by.setdefault(aid, []).append(sid)
+    titles = services.assignment_ref_titles(rows)
     out = []
     for a in rows:
-        targets = [r[0] for r in fetch_all("SELECT student_id FROM assignment_targets WHERE assignment_id = ?",
-                                           (a["assignment_id"],))]
-        per_student = [services.assignment_for_student(a, sid) for sid in targets]
+        targets = targets_by.get(a["assignment_id"], [])
+        title = titles[(a["kind"], a["ref_id"])]
+        per_student = list(services.assignments_for_students(a, targets, title).values())
         statuses = [s["status"] for s in per_student]
-        scores = [s["score"]["percent"] for s in per_student if s.get("score")]
-        out.append({**a, "ref_title": services.assignment_ref_title(a["kind"], a["ref_id"]),
+        scored = [s["score"] for s in per_student if s.get("score")]
+        # Quiz and lesson scores are pooled (total earned / total possible); a game's score is its stars.
+        possible = sum(sc["possible"] for sc in scored)
+        out.append({**a, "ref_title": title,
                     "assigned": len(targets), "completed": statuses.count("completed"),
                     "overdue": statuses.count("overdue"), "pending": statuses.count("pending"),
-                    "average_score": round(sum(scores) / len(scores)) if scores else None,
-                    "scored": len(scores)})
+                    "average_score": round(sum(sc["earned"] for sc in scored) / possible * 100) if possible else None,
+                    "scored": len(scored)})
     return {"assignments": out}
 
 
@@ -285,9 +300,11 @@ def assignment_detail(assignment_id: int, teacher=Depends(current_teacher)):
     rows = fetch_dicts("SELECT s.student_id, s.name, s.roll_no FROM assignment_targets t "
                        "JOIN students s ON s.student_id = t.student_id WHERE t.assignment_id = ? ORDER BY s.name",
                        (assignment_id,))
-    students = [{**r, **{k: v for k, v in services.assignment_for_student(a, r["student_id"]).items()
+    title = services.assignment_ref_title(a["kind"], a["ref_id"])
+    states = services.assignments_for_students(a, [r["student_id"] for r in rows], title)
+    students = [{**r, **{k: v for k, v in states[r["student_id"]].items()
                          if k in ("status", "progress", "detail", "completed_at")}} for r in rows]
-    return {"assignment": {**a, "ref_title": services.assignment_ref_title(a["kind"], a["ref_id"])},
+    return {"assignment": {**a, "ref_title": title},
             "students": students}
 
 
@@ -309,8 +326,8 @@ def list_quizzes(teacher=Depends(current_teacher)):
     rows = fetch_dicts(
         "SELECT q.*, (SELECT COUNT(*) FROM quiz_questions qq WHERE qq.quiz_id = q.quiz_id) AS question_count, "
         "(SELECT COUNT(*) FROM quiz_submissions s WHERE s.quiz_id = q.quiz_id) AS submissions, "
-        "(SELECT AVG(score * 100.0 / max_score) FROM quiz_submissions s WHERE s.quiz_id = q.quiz_id "
-        " AND max_score > 0) AS average FROM quizzes q WHERE teacher_id = ? ORDER BY created_at DESC",
+        "(SELECT SUM(correct_count) * 100.0 / SUM(total_questions) FROM quiz_submissions s "
+        " WHERE s.quiz_id = q.quiz_id AND total_questions > 0) AS average FROM quizzes q WHERE teacher_id = ? ORDER BY created_at DESC",
         (teacher["teacher_id"],))
     for r in rows:
         r["average"] = round(r["average"], 1) if r["average"] is not None else None

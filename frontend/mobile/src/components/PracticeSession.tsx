@@ -253,13 +253,18 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
       return;
     }
 
-    const data = await getNextQuestion(studentId, lessonId, excludes);
-    if (data) {
-      setActivity(data);
-    } else {
-      setError('No available questions for this session.');
+    try {
+      const data = await getNextQuestion(studentId, lessonId, excludes);
+      if (data) {
+        setActivity(data);
+      } else {
+        setError('No available questions for this session.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Could not load the next question.');
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   useEffect(() => {
@@ -297,9 +302,9 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
   const handleSubmit = async () => {
     if (!studentAnswer.trim() || !activity?.question) return;
 
+    if (isSubmitting) return; // one request per answer
+
     const currentQId = activity.question.question_id;
-    const updatedExcludes = [...answeredIds, currentQId];
-    setAnsweredIds(updatedExcludes);
 
     setIsSubmitting(true);
     setError('');
@@ -311,6 +316,8 @@ export const PracticeSession: React.FC<PracticeSessionProps> = ({
         studentAnswer.trim(),
         lessonId
       );
+      // Count the question as answered only once the server has saved it.
+      setAnsweredIds((prev) => (prev.includes(currentQId) ? prev : [...prev, currentQId]));
       setLastResult(result);
       setSubmittedCount((prev) => prev + 1);
       if (result.is_correct) {

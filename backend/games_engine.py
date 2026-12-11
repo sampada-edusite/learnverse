@@ -384,9 +384,10 @@ def public_game(game):
 # Progress
 # =====================================================================
 
-def level_progress(student_id, game_id):
-    rows = fetch_dicts("SELECT level, best_score, stars, plays FROM game_progress WHERE student_id = ? AND game_id = ?",
-                       (student_id, game_id))
+def level_progress(student_id, game_id, rows=None):
+    if rows is None:
+        rows = fetch_dicts("SELECT level, best_score, stars, plays FROM game_progress WHERE student_id = ? AND game_id = ?",
+                           (student_id, game_id))
     by_level = {r["level"]: r for r in rows}
     levels, unlocked = [], True
     for lvl in range(1, LEVELS + 1):
@@ -399,13 +400,18 @@ def level_progress(student_id, game_id):
 
 def catalog(student_id=None, subject=None):
     out = []
+    progress = {}
+    if student_id:  # one query for every game instead of one per game
+        for r in fetch_dicts("SELECT game_id, level, best_score, stars, plays FROM game_progress WHERE student_id = ?",
+                             (student_id,)):
+            progress.setdefault(r["game_id"], []).append(r)
     for game in GAMES:
         if subject and game["subject"] != subject:
             continue
         item = public_game(game)
         item["levels_count"] = LEVELS
         if student_id:
-            levels = level_progress(student_id, game["game_id"])
+            levels = level_progress(student_id, game["game_id"], progress.get(game["game_id"], []))
             item["levels"] = levels
             item["total_stars"] = sum(l["stars"] for l in levels)
             item["highest_unlocked"] = max(l["level"] for l in levels if l["unlocked"])

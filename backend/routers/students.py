@@ -39,6 +39,7 @@ class StudentLogin(BaseModel):
 
 class QuizSubmit(BaseModel):
     answers: Dict[str, str]
+    client_ref: Optional[str] = Field(None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 def require_student(student_id):
@@ -134,7 +135,7 @@ def submit_quiz(student_id: str, quiz_id: int, body: QuizSubmit):
     if quiz_id not in _assigned_quiz_ids(student_id):
         raise HTTPException(status_code=403, detail="This quiz has not been assigned to you.")
     try:
-        return services.grade_quiz(quiz_id, student_id, body.answers)
+        return services.grade_quiz(quiz_id, student_id, body.answers, client_ref=body.client_ref)
     except services.ServiceError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc))
 

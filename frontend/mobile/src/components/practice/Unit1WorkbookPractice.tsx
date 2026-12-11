@@ -508,7 +508,8 @@ export const Unit1WorkbookPractice: React.FC<Unit1WorkbookPracticeProps> = ({
         studentId,
         currentQ.dbQuestionId,
         isCorrectLocal ? currentQ.expectedAnswer : 'wrong_attempt',
-        '1.1'
+        '1.1',
+        { keepIfOffline: true } // not lost when offline: kept on the device and sent later
       );
       if (res.mastery?.accuracy) {
         backendAccuracy = res.mastery.accuracy;

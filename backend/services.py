@@ -19,16 +19,15 @@ class ServiceError(Exception):
 
 # ----------------------------------------------------------------- students
 
-def public_student(row):
+def public_student(row, teachers_by_student=None, teachers_by_id=None):
+    """Student fields safe to return. teachers_by_student/teachers_by_id are optional pre-fetched lookups
+    (see student_teacher_lookup) so a list of students does not need two queries per student."""
     if not row:
         return None
-    teacher = None
-    if row.get("teacher_id"):
-        t = fetch_dict("SELECT teacher_id, name, school FROM teachers WHERE teacher_id = ?", (row["teacher_id"],))
-        teacher = t
-    teachers = fetch_dicts(
-        "SELECT t.teacher_id, t.name, t.school, ts.subject FROM teacher_students ts JOIN teachers t "
-        "ON t.teacher_id = ts.teacher_id WHERE ts.student_id = ? ORDER BY ts.added_at", (row["student_id"],))
+    if teachers_by_student is None:
+        teachers_by_student, teachers_by_id = student_teacher_lookup([row["student_id"]], [row.get("teacher_id")])
+    teachers = teachers_by_student.get(row["student_id"], [])
+    teacher = teachers_by_id.get(row.get("teacher_id")) if row.get("teacher_id") else None
     if teacher is None and teachers:
         teacher = {k: teachers[0][k] for k in ("teacher_id", "name", "school")}
     return {
@@ -44,6 +43,29 @@ def public_student(row):
         "created_at": row.get("created_at"),
         "last_active": row.get("last_active"),
     }
+
+
+def _marks(values):
+    return ",".join("?" * len(values))
+
+
+def student_teacher_lookup(student_ids, teacher_ids=()):
+    """({student_id: [teachers in join order]}, {teacher_id: teacher}) in two queries."""
+    by_student, by_id = {}, {}
+    student_ids = [s for s in dict.fromkeys(student_ids) if s]
+    if student_ids:
+        for t in fetch_dicts(
+                "SELECT ts.student_id, t.teacher_id, t.name, t.school, ts.subject FROM teacher_students ts "
+                f"JOIN teachers t ON t.teacher_id = ts.teacher_id WHERE ts.student_id IN ({_marks(student_ids)}) "
+                "ORDER BY ts.added_at", student_ids):
+            sid = t.pop("student_id")
+            by_student.setdefault(sid, []).append(t)
+    teacher_ids = [t for t in dict.fromkeys(teacher_ids) if t]
+    if teacher_ids:
+        for t in fetch_dicts(f"SELECT teacher_id, name, school FROM teachers WHERE teacher_id IN ({_marks(teacher_ids)})",
+                             teacher_ids):
+            by_id[t["teacher_id"]] = t
+    return by_student, by_id
 
 
 def mask_mobile(mobile):
@@ -177,7 +199,7 @@ def lesson_progress(student_id, subject=None, class_level=None):
     return out
 
 
-def subject_breakdown(student_id):
+def subject_breakdown(student_id, lessons_by_subject=None):
     rows = fetch_dicts(
         """
         SELECT l.subject, COUNT(a.attempt_id) AS attempts, COALESCE(SUM(a.is_correct), 0) AS correct
@@ -188,10 +210,14 @@ def subject_breakdown(student_id):
         (student_id,),
     )
     stats = {r["subject"]: r for r in rows}
+    if lessons_by_subject is None:  # one lesson_progress call for all subjects
+        lessons_by_subject = {}
+        for l in lesson_progress(student_id):
+            lessons_by_subject.setdefault(l["subject"], []).append(l)
     out = []
     for subject in ("English", "Mathematics", "Marathi"):
         r = stats.get(subject, {"attempts": 0, "correct": 0})
-        lessons = lesson_progress(student_id, subject)
+        lessons = lessons_by_subject.get(subject, [])
         concepts = sum(l["concept_count"] for l in lessons)
         mastered = sum(l["mastered_concepts"] for l in lessons)
         out.append({
@@ -234,112 +260,125 @@ def streak_days(student_id):
 
 # ----------------------------------------------------------------- assignments
 
-def _assignment_progress(a, student_id):
-    created = a["created_at"]
+def _assignment_rows(a, student_ids):
+    """Raw progress/score data for one assignment and many students, in a single query."""
+    created, marks = a["created_at"], _marks(student_ids)
     if a["kind"] == "quiz":
-        sub = fetch_dict(
-            "SELECT score, max_score, submitted_at FROM quiz_submissions WHERE quiz_id = ? AND student_id = ? "
-            "AND submitted_at >= ? ORDER BY score DESC LIMIT 1",
-            (int(a["ref_id"]), student_id, created),
-        )
-        if sub:
-            return 1.0, f"Scored {sub['score']}/{sub['max_score']}", sub["submitted_at"]
-        return 0.0, "Not attempted yet", None
+        out = {}
+        for r in fetch_dicts(
+                "SELECT student_id, score, max_score, submitted_at FROM quiz_submissions WHERE quiz_id = ? "
+                f"AND submitted_at >= ? AND student_id IN ({marks}) ORDER BY score DESC, submitted_at ASC",
+                [int(a["ref_id"]), created] + list(student_ids)):
+            out.setdefault(r["student_id"], r)  # best score per student
+        return out
+    if a["kind"] == "game":
+        return {r["student_id"]: r for r in fetch_dicts(
+            "SELECT student_id, MAX(stars) AS stars, MAX(score) AS score, MAX(created_at) AS at FROM game_attempts "
+            f"WHERE game_id = ? AND COALESCE(level, 1) >= ? AND created_at >= ? AND student_id IN ({marks}) "
+            "GROUP BY student_id", [a["ref_id"], a.get("level") or 1, created] + list(student_ids))}
+    return {r["student_id"]: r for r in fetch_dicts(
+        f"""
+        SELECT a.student_id, COUNT(*) AS n, COALESCE(SUM(a.is_correct), 0) AS k, MAX(a.attempt_time) AS at
+        FROM attempts a JOIN questions q ON q.question_id = a.question_id JOIN concepts c ON c.concept_id = q.concept_id
+        WHERE c.lesson_id = ? AND a.attempt_time >= ? AND COALESCE(a.source, 'practice') != 'quiz'
+          AND a.student_id IN ({marks}) GROUP BY a.student_id
+        """, [a["ref_id"], created] + list(student_ids))}
+
+
+def _assignment_state(a, row):
+    """(progress, detail, completed_at, score) from a _assignment_rows entry (None when nothing done).
+    score is {"earned", "possible", "percent", "label"} or None if not attempted."""
+    if a["kind"] == "quiz":
+        if not row:
+            return 0.0, "Not attempted yet", None, None
+        score = None
+        if row["max_score"]:
+            pct = round(row["score"] / row["max_score"] * 100)
+            score = {"earned": row["score"], "possible": row["max_score"], "percent": pct,
+                     "label": f"{row['score']}/{row['max_score']} ({pct}%)"}
+        return 1.0, f"Scored {row['score']}/{row['max_score']}", row["submitted_at"], score
     if a["kind"] == "game":
         level = a.get("level") or 1
-        row = fetch_dict(
-            "SELECT MAX(stars) AS stars, MAX(created_at) AS at FROM game_attempts "
-            "WHERE student_id = ? AND game_id = ? AND COALESCE(level, 1) >= ? AND created_at >= ?",
-            (student_id, a["ref_id"], level, created),
-        )
-        if row and row["stars"]:
-            return 1.0, f"Played level {level}+ — {row['stars']}★", row["at"]
-        return 0.0, f"Play level {level}", None
+        if not row or row["stars"] is None:
+            return 0.0, f"Play level {level}", None, None
+        pct = round(row["stars"] / 3 * 100)
+        score = {"earned": row["stars"], "possible": 3, "percent": pct,
+                 "label": f"{row['stars']}★ · best score {row['score']}"}
+        if row["stars"]:
+            return 1.0, f"Played level {level}+ — {row['stars']}★", row["at"], score
+        return 0.0, f"Play level {level}", None, score
     target = a.get("target_count") or DEFAULT_LESSON_TARGET
-    row = fetch_dict(
-        """
-        SELECT COUNT(*) AS n, MAX(a.attempt_time) AS at FROM attempts a
-        JOIN questions q ON q.question_id = a.question_id JOIN concepts c ON c.concept_id = q.concept_id
-        WHERE a.student_id = ? AND c.lesson_id = ? AND a.attempt_time >= ? AND COALESCE(a.source, 'practice') != 'quiz'
-        """,
-        (student_id, a["ref_id"], created),
-    )
     n = row["n"] if row else 0
-    return min(n / target, 1.0), f"{min(n, target)}/{target} questions practised", row["at"] if n >= target else None
+    score = None
+    if n:
+        pct = round(row["k"] / n * 100)
+        score = {"earned": row["k"], "possible": n, "percent": pct, "label": f"{row['k']}/{n} correct ({pct}%)"}
+    return (min(n / target, 1.0), f"{min(n, target)}/{target} questions practised",
+            row["at"] if n >= target else None, score)
 
 
 def assignment_ref_title(kind, ref_id):
-    if kind == "lesson":
-        r = fetch_dict("SELECT lesson_name, subject, class FROM lessons WHERE lesson_id = ?", (ref_id,))
-        return f"{r['subject']} · {r['lesson_name']}" if r else ref_id
-    if kind == "quiz":
-        r = fetch_dict("SELECT title, subject, quiz_type FROM quizzes WHERE quiz_id = ?", (int(ref_id),))
-        label = {"homework": "Homework", "test": "Test"}.get((r or {}).get("quiz_type"), "Quiz")
-        if not r:
-            return f"Quiz #{ref_id}"
-        return r["title"] if r["title"].startswith(f"{label} ·") else f"{label} · {r['title']}"
+    return assignment_ref_titles([{"kind": kind, "ref_id": ref_id}])[(kind, ref_id)]
+
+
+def assignment_ref_titles(assignments):
+    """{(kind, ref_id): display title} for many assignments, with one query per kind."""
     from games_engine import GAMES_BY_ID
-    g = GAMES_BY_ID.get(ref_id)
-    return f"Game · {g['title']}" if g else ref_id
+    keys = list(dict.fromkeys((a["kind"], a["ref_id"]) for a in assignments))
+    lesson_ids = [r for k, r in keys if k == "lesson"]
+    quiz_ids = [int(r) for k, r in keys if k == "quiz" and str(r).isdigit()]
+    lessons = {r["lesson_id"]: r for r in fetch_dicts(
+        f"SELECT lesson_id, lesson_name, subject FROM lessons WHERE lesson_id IN ({_marks(lesson_ids)})",
+        lesson_ids)} if lesson_ids else {}
+    quizzes = {r["quiz_id"]: r for r in fetch_dicts(
+        f"SELECT quiz_id, title, quiz_type FROM quizzes WHERE quiz_id IN ({_marks(quiz_ids)})",
+        quiz_ids)} if quiz_ids else {}
+    out = {}
+    for kind, ref_id in keys:
+        if kind == "lesson":
+            r = lessons.get(ref_id)
+            out[(kind, ref_id)] = f"{r['subject']} · {r['lesson_name']}" if r else ref_id
+        elif kind == "quiz":
+            r = quizzes.get(int(ref_id)) if str(ref_id).isdigit() else None
+            if not r:
+                out[(kind, ref_id)] = f"Quiz #{ref_id}"
+                continue
+            label = {"homework": "Homework", "test": "Test"}.get(r.get("quiz_type"), "Quiz")
+            out[(kind, ref_id)] = r["title"] if r["title"].startswith(f"{label} ·") else f"{label} · {r['title']}"
+        else:
+            g = GAMES_BY_ID.get(ref_id)
+            out[(kind, ref_id)] = f"Game · {g['title']}" if g else ref_id
+    return out
 
 
-def _assignment_score(a, student_id):
-    """Score for an assignment: {"earned", "possible", "percent", "label"} or None if not attempted."""
-    created = a["created_at"]
-    if a["kind"] == "quiz":
-        sub = fetch_dict(
-            "SELECT score, max_score FROM quiz_submissions WHERE quiz_id = ? AND student_id = ? "
-            "AND submitted_at >= ? ORDER BY score DESC LIMIT 1",
-            (int(a["ref_id"]), student_id, created),
-        )
-        if not sub or not sub["max_score"]:
-            return None
-        pct = round(sub["score"] / sub["max_score"] * 100)
-        return {"earned": sub["score"], "possible": sub["max_score"], "percent": pct,
-                "label": f"{sub['score']}/{sub['max_score']} ({pct}%)"}
-    if a["kind"] == "game":
-        level = a.get("level") or 1
-        row = fetch_dict(
-            "SELECT MAX(stars) AS stars, MAX(score) AS score FROM game_attempts "
-            "WHERE student_id = ? AND game_id = ? AND COALESCE(level, 1) >= ? AND created_at >= ?",
-            (student_id, a["ref_id"], level, created),
-        )
-        if not row or row["stars"] is None:
-            return None
-        pct = round(row["stars"] / 3 * 100)
-        return {"earned": row["stars"], "possible": 3, "percent": pct,
-                "label": f"{row['stars']}★ · best score {row['score']}"}
-    row = fetch_dict(
-        """
-        SELECT COUNT(*) AS n, COALESCE(SUM(a.is_correct), 0) AS k FROM attempts a
-        JOIN questions q ON q.question_id = a.question_id JOIN concepts c ON c.concept_id = q.concept_id
-        WHERE a.student_id = ? AND c.lesson_id = ? AND a.attempt_time >= ? AND COALESCE(a.source, 'practice') != 'quiz'
-        """,
-        (student_id, a["ref_id"], created),
-    )
-    if not row or not row["n"]:
-        return None
-    pct = round(row["k"] / row["n"] * 100)
-    return {"earned": row["k"], "possible": row["n"], "percent": pct, "label": f"{row['k']}/{row['n']} correct ({pct}%)"}
+def assignments_for_students(a, student_ids, ref_title=None):
+    """{student_id: assignment status} for one assignment, using one query for all students."""
+    student_ids = list(dict.fromkeys(student_ids))
+    rows = _assignment_rows(a, student_ids) if student_ids else {}
+    if ref_title is None:
+        ref_title = assignment_ref_title(a["kind"], a["ref_id"])
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    out = {}
+    for sid in student_ids:
+        progress, detail, completed_at, score = _assignment_state(a, rows.get(sid))
+        if progress >= 1.0:
+            status = "completed"
+        elif a.get("due_date") and a["due_date"] < today:
+            status = "overdue"
+        else:
+            status = "pending"
+        out[sid] = {
+            "assignment_id": a["assignment_id"], "title": a["title"], "kind": a["kind"], "ref_id": a["ref_id"],
+            "ref_title": ref_title, "level": a.get("level"),
+            "target_count": a.get("target_count"), "instructions": a.get("instructions"), "due_date": a.get("due_date"),
+            "created_at": a["created_at"], "status": status, "progress": round(progress, 3), "detail": detail,
+            "completed_at": completed_at, "score": score,
+        }
+    return out
 
 
 def assignment_for_student(a, student_id):
-    progress, detail, completed_at = _assignment_progress(a, student_id)
-    score = _assignment_score(a, student_id)
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if progress >= 1.0:
-        status = "completed"
-    elif a.get("due_date") and a["due_date"] < today:
-        status = "overdue"
-    else:
-        status = "pending"
-    return {
-        "assignment_id": a["assignment_id"], "title": a["title"], "kind": a["kind"], "ref_id": a["ref_id"],
-        "ref_title": assignment_ref_title(a["kind"], a["ref_id"]), "level": a.get("level"),
-        "target_count": a.get("target_count"), "instructions": a.get("instructions"), "due_date": a.get("due_date"),
-        "created_at": a["created_at"], "status": status, "progress": round(progress, 3), "detail": detail,
-        "completed_at": completed_at, "score": score,
-    }
+    return assignments_for_students(a, [student_id])[student_id]
 
 
 def student_assignments(student_id, teacher_id=None):
@@ -352,8 +391,9 @@ def student_assignments(student_id, teacher_id=None):
         query += " AND a.teacher_id = ?"
         params.append(teacher_id)
     rows = fetch_dicts(query + " ORDER BY COALESCE(a.due_date, '9999') ASC, a.created_at DESC", params)
-    return [{**assignment_for_student(a, student_id), "teacher_id": a["teacher_id"], "teacher_name": a.get("teacher_name")}
-            for a in rows]
+    titles = assignment_ref_titles(rows)
+    return [{**assignments_for_students(a, [student_id], titles[(a["kind"], a["ref_id"])])[student_id],
+             "teacher_id": a["teacher_id"], "teacher_name": a.get("teacher_name")} for a in rows]
 
 
 # ----------------------------------------------------------------- quizzes
@@ -420,7 +460,7 @@ def save_quiz(teacher_id, data, quiz_id=None):
     return quiz_with_questions(quiz_id, include_answers=True)
 
 
-def grade_quiz(quiz_id, student_id, answers):
+def grade_quiz(quiz_id, student_id, answers, client_ref=None):
     quiz = quiz_with_questions(quiz_id, include_answers=True)
     if not quiz:
         raise ServiceError("Quiz not found.", 404)
@@ -432,21 +472,35 @@ def grade_quiz(quiz_id, student_id, answers):
             score += q["points"]
         results.append({"id": q["id"], "question": q["question"], "your_answer": given,
                         "correct_answer": q["correct_answer"], "is_correct": correct, "points": q["points"]})
-    execute_commit(
-        "INSERT INTO quiz_submissions (quiz_id, student_id, score, max_score, answers, submitted_at, correct_count, "
-        "total_questions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (quiz_id, student_id, score, quiz["max_score"], json.dumps(answers, ensure_ascii=False), now_utc(),
-         sum(1 for r in results if r["is_correct"]), len(results)),
-    )
-    execute_commit("UPDATE students SET last_active = ?, coins = coins + ? WHERE student_id = ?",
-                   (now_utc(), score, student_id))
-    performance = _record_quiz_performance(student_id, quiz, results)
+    # A submission the app sends again (retry, double tap) carries the same client_ref: it is graded the
+    # same way but saved, rewarded and counted only once.
+    duplicate = bool(client_ref and fetch_one("SELECT 1 FROM quiz_submissions WHERE client_ref = ? AND student_id = ?",
+                                              (client_ref, student_id)))
+    if not duplicate:
+        when = now_utc()
+        connection = get_connection()
+        try:
+            cur = connection.cursor()
+            cur.execute(
+                "INSERT INTO quiz_submissions (quiz_id, student_id, score, max_score, answers, submitted_at, "
+                "correct_count, total_questions, client_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                (quiz_id, student_id, score, quiz["max_score"], json.dumps(answers, ensure_ascii=False), when,
+                 sum(1 for r in results if r["is_correct"]), len(results), client_ref),
+            )
+            duplicate = cur.rowcount == 0  # a concurrent copy of the same request won the race
+            if not duplicate:
+                cur.execute("UPDATE students SET last_active = ?, coins = coins + ? WHERE student_id = ?",
+                            (when, score, student_id))
+            connection.commit()
+        finally:
+            connection.close()
+    performance = _record_quiz_performance(student_id, quiz, results, record=not duplicate)
     return {"quiz_id": quiz_id, "title": quiz["title"], "score": score, "max_score": quiz["max_score"],
             "percentage": round(score / quiz["max_score"] * 100) if quiz["max_score"] else 0, "results": results,
             **performance}
 
 
-def _record_quiz_performance(student_id, quiz, results):
+def _record_quiz_performance(student_id, quiz, results, record=True):
     """Accuracy = correct answers / total questions x 100. Answers to questions that come from the
     curriculum question bank are also saved as attempts, so chapter-wise mastery and weak concepts update."""
     from mastery_engine import calculate_mastery
@@ -466,7 +520,7 @@ def _record_quiz_performance(student_id, quiz, results):
         qid = by_id[r["id"]].get("source_question_id")
         if qid in bank_ids:
             rows.append((student_id, qid, r["your_answer"] or "", 1 if r["is_correct"] else 0, when))
-    if rows:
+    if rows and record:
         connection = get_connection()
         try:
             cur = connection.cursor()
@@ -577,41 +631,84 @@ def student_history(student_id, limit=30):
     return {"answers": answers, "quizzes": quizzes, "games": games}
 
 
-def student_summary(student_id):
-    row = fetch_one(
-        "SELECT COUNT(*), COALESCE(SUM(is_correct), 0), MAX(attempt_time) FROM attempts WHERE student_id = ?",
-        (student_id,),
-    )
-    games = fetch_one("SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM game_attempts WHERE student_id = ?",
-                      (student_id,))
-    mastered = fetch_one(
-        """
-        SELECT COUNT(*) FROM (
-            SELECT q.concept_id, SUM(a.is_correct) * 100.0 / COUNT(*) AS acc FROM attempts a
-            JOIN questions q ON q.question_id = a.question_id WHERE a.student_id = ? GROUP BY q.concept_id
-        ) WHERE acc >= 80
-        """,
-        (student_id,),
-    )[0]
-    total, correct = row[0], row[1]
-    return {
-        "attempts": total,
-        "correct": correct,
-        "accuracy": round(correct / total * 100, 1) if total else 0.0,
-        "last_practice": row[2],
-        "games_played": games[0],
-        "game_stars": games[1],
-        "mastered_concepts": mastered,
-    }
+def accuracy_totals(student_ids, teacher_id=None):
+    """{student_id: (correct, total)} over every answered question that counts towards accuracy:
+    practice answers (typed or spoken) plus every question of each homework, quiz and test submission.
+
+    Quiz answers that are also copied into `attempts` (source 'quiz', for mastery) and game rounds are not
+    counted again here, so each answered question is counted exactly once. With teacher_id, homework,
+    quizzes and tests are limited to that teacher's own (the same rule as activity_performance)."""
+    student_ids = list(dict.fromkeys(student_ids))
+    totals = {sid: [0, 0] for sid in student_ids}
+    if not student_ids:
+        return {}
+    marks = _marks(student_ids)
+    for sid, correct, total in fetch_all(
+            f"SELECT student_id, COALESCE(SUM(is_correct), 0), COUNT(*) FROM attempts WHERE student_id IN ({marks}) "
+            "AND COALESCE(source, 'practice') IN ('practice', 'voice') GROUP BY student_id", student_ids):
+        totals[sid][0] += correct or 0
+        totals[sid][1] += total or 0
+    query = ("SELECT s.student_id, COALESCE(SUM(s.correct_count), 0), COALESCE(SUM(s.total_questions), 0) "
+             f"FROM quiz_submissions s JOIN quizzes q ON q.quiz_id = s.quiz_id WHERE s.student_id IN ({marks})")
+    params = list(student_ids)
+    if teacher_id:
+        query += " AND q.teacher_id = ?"
+        params.append(teacher_id)
+    for sid, correct, total in fetch_all(query + " GROUP BY s.student_id", params):
+        totals[sid][0] += correct or 0
+        totals[sid][1] += total or 0
+    return {sid: (c, t) for sid, (c, t) in totals.items()}
+
+
+def student_summaries(student_ids, teacher_id=None):
+    """{student_id: summary} for many students in a fixed number of queries."""
+    student_ids = list(dict.fromkeys(student_ids))
+    if not student_ids:
+        return {}
+    marks = _marks(student_ids)
+    totals = accuracy_totals(student_ids, teacher_id)
+    last = {r[0]: r[1] for r in fetch_all(
+        f"SELECT student_id, MAX(attempt_time) FROM attempts WHERE student_id IN ({marks}) GROUP BY student_id",
+        student_ids)}
+    games = {r[0]: (r[1], r[2]) for r in fetch_all(
+        f"SELECT student_id, COUNT(*), COALESCE(SUM(stars), 0) FROM game_attempts WHERE student_id IN ({marks}) "
+        "GROUP BY student_id", student_ids)}
+    mastered = {r[0]: r[1] for r in fetch_all(
+        f"""
+        SELECT student_id, COUNT(*) FROM (
+            SELECT a.student_id, q.concept_id, SUM(a.is_correct) * 100.0 / COUNT(*) AS acc FROM attempts a
+            JOIN questions q ON q.question_id = a.question_id WHERE a.student_id IN ({marks})
+            GROUP BY a.student_id, q.concept_id
+        ) WHERE acc >= 80 GROUP BY student_id
+        """, student_ids)}
+    out = {}
+    for sid in student_ids:
+        correct, total = totals.get(sid, (0, 0))
+        g = games.get(sid, (0, 0))
+        out[sid] = {
+            "attempts": total,
+            "correct": correct,
+            "accuracy": _acc(correct, total),
+            "last_practice": last.get(sid),
+            "games_played": g[0],
+            "game_stars": g[1],
+            "mastered_concepts": mastered.get(sid, 0),
+        }
+    return out
+
+
+def student_summary(student_id, teacher_id=None):
+    return student_summaries([student_id], teacher_id)[student_id]
 
 
 def teacher_analytics(teacher_id):
     students = sorted(teacher_students_rows(teacher_id), key=lambda r: r["name"])
     ids = [s["student_id"] for s in students]
     week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    summaries = student_summaries(ids, teacher_id)
     per_student = []
     for s in students:
-        summary = student_summary(s["student_id"])
+        summary = summaries[s["student_id"]]
         per_student.append({"student_id": s["student_id"], "name": s["name"], "student_class": s["student_class"],
                             "roll_no": s.get("roll_no"), "last_active": s.get("last_active"), **summary,
                             "active_this_week": bool(s.get("last_active") and s["last_active"] >= week_ago)})
@@ -619,8 +716,8 @@ def teacher_analytics(teacher_id):
         "total_students": len(students),
         "active_this_week": sum(1 for p in per_student if p["active_this_week"]),
         "total_attempts": sum(p["attempts"] for p in per_student),
-        "average_accuracy": (round(sum(p["accuracy"] for p in per_student if p["attempts"]) /
-                                   sum(1 for p in per_student if p["attempts"]), 1)
+        # class accuracy = all correct answers / all answered questions (not an average of percentages)
+        "average_accuracy": (_acc(sum(p["correct"] for p in per_student), sum(p["attempts"] for p in per_student))
                              if any(p["attempts"] for p in per_student) else None),
         "games_played": sum(p["games_played"] for p in per_student),
         "students": per_student,
@@ -682,9 +779,10 @@ def teacher_analytics(teacher_id):
         for i in range(14)
     ]
     quiz = fetch_one(
-        f"SELECT AVG(score * 100.0 / max_score) FROM quiz_submissions s JOIN quizzes q ON q.quiz_id = s.quiz_id "
-        f"WHERE q.teacher_id = ? AND s.student_id IN ({marks}) AND s.max_score > 0", [teacher_id] + ids)
-    result["quiz_average"] = round(quiz[0], 1) if quiz and quiz[0] is not None else None
+        f"SELECT COALESCE(SUM(s.correct_count), 0), COALESCE(SUM(s.total_questions), 0) FROM quiz_submissions s "
+        f"JOIN quizzes q ON q.quiz_id = s.quiz_id WHERE q.teacher_id = ? AND s.student_id IN ({marks})",
+        [teacher_id] + ids)
+    result["quiz_average"] = _acc(quiz[0], quiz[1]) if quiz and quiz[1] else None
     return result
 
 

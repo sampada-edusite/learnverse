@@ -453,18 +453,146 @@ export const FALLBACK_QUESTIONS: QuestionPayload[] = [
   },
 ];
 
-let fallbackQuestionIndex = 0;
 
-// Fetch helper with timeout for instant response on Expo mobile scanner
-async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs: number = 3500): Promise<Response> {
+// ------------------------------------------------------------------ network helpers
+// The hosted backend can take several seconds to wake up, so requests get a generous timeout and one
+// automatic retry. Writes carry a client_ref (unique per answer / game round) so a retried request is
+// saved only once by the server.
+const REQUEST_TIMEOUT_MS = 20000;
+
+async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutMs: number = REQUEST_TIMEOUT_MS): Promise<Response> {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
     clearTimeout(id);
-    return response;
-  } catch (err) {
-    clearTimeout(id);
+  }
+}
+
+const isRetryableStatus = (status: number) => status === 0 || status === 502 || status === 503 || status === 504;
+
+class RequestError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** GET or POST JSON with one retry on network errors / gateway errors. Throws RequestError. */
+async function requestJson<T = any>(path: string, body?: any, retries = 1): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    let status = 0;
+    try {
+      const res = await fetchWithTimeout(`${getApiUrl()}${path}`, body === undefined ? {} : {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      status = res.status;
+      const data = await res.json().catch(() => null);
+      if (res.ok) return data as T;
+      if (!isRetryableStatus(status) || attempt >= retries) {
+        const detail = data?.detail;
+        throw new RequestError(typeof detail === 'string' ? detail : `Request failed (HTTP ${status})`, status);
+      }
+    } catch (err: any) {
+      if (err instanceof RequestError) throw err;
+      if (attempt >= retries) {
+        throw new RequestError("Can't reach the LearnVerse server. Please check your internet connection and try again.", 0);
+      }
+    }
+    await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+  }
+}
+
+/** Unique id for one answer / game round (sent as client_ref). */
+export function newClientRef(): string {
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `lv-${Date.now().toString(36)}-${rand}`;
+}
+
+// The same submission retried by the student (after a failed request) keeps its client_ref, so it is
+// never saved twice; once the server has confirmed it, a later identical answer is a new attempt.
+const pendingRefs = new Map<string, string>();
+function refFor(key: string): string {
+  let ref = pendingRefs.get(key);
+  if (!ref) {
+    ref = newClientRef();
+    pendingRefs.set(key, ref);
+  }
+  return ref;
+}
+
+// ------------------------------------------------------------------ offline outbox
+// Answers and game results that could not reach the server (no network / server waking up) are kept on
+// the device and sent again later, so a student's work is not lost. Each keeps its client_ref.
+const OUTBOX_KEY = '@learnverse_outbox_v1';
+const OUTBOX_LIMIT = 300;
+interface OutboxItem { path: string; body: any; queuedAt: number }
+let flushing: Promise<number> | null = null;
+
+async function readOutbox(): Promise<OutboxItem[]> {
+  try {
+    const raw = await AsyncStorage.getItem(OUTBOX_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function queueOutbox(path: string, body: any): Promise<void> {
+  try {
+    const items = await readOutbox();
+    if (items.some((i) => i.body?.client_ref && i.body.client_ref === body.client_ref)) return;
+    items.push({ path, body, queuedAt: Date.now() });
+    await AsyncStorage.setItem(OUTBOX_KEY, JSON.stringify(items.slice(-OUTBOX_LIMIT)));
+  } catch (e) {
+    console.warn('Could not keep unsent work on this device:', e);
+  }
+}
+
+/** Send work saved while offline. Returns how many items were delivered. Safe to call any time. */
+export function flushOutbox(): Promise<number> {
+  if (flushing) return flushing;
+  flushing = (async () => {
+    let sent = 0;
+    try {
+      let items = await readOutbox();
+      while (items.length) {
+        const item = items[0];
+        try {
+          await requestJson(item.path, item.body, 0);
+          sent++;
+        } catch (err: any) {
+          // A 4xx means the server will never accept it (e.g. the question was removed): drop it.
+          // Anything else (offline, server error) — stop and try again later.
+          if (!(err instanceof RequestError) || err.status === 0 || err.status >= 500) break;
+        }
+        items = items.slice(1);
+        await AsyncStorage.setItem(OUTBOX_KEY, JSON.stringify(items));
+      }
+    } catch (e) {
+      console.warn('Outbox flush failed:', e);
+    } finally {
+      flushing = null;
+    }
+    return sent;
+  })();
+  return flushing;
+}
+
+/** POST a write; on a network/server failure keep it in the outbox (when queueOnFailure) and rethrow. */
+async function postWrite<T = any>(path: string, body: any, queueOnFailure: boolean): Promise<T> {
+  try {
+    const data = await requestJson<T>(path, body);
+    flushOutbox();
+    return data;
+  } catch (err: any) {
+    if (queueOnFailure && err instanceof RequestError && (err.status === 0 || err.status >= 500)) {
+      await queueOutbox(path, body);
+    }
     throw err;
   }
 }
@@ -472,10 +600,7 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
 // 1. Fetch lessons
 export async function getLessons(): Promise<LessonItem[]> {
   try {
-    const baseUrl = getApiUrl();
-    const res = await fetchWithTimeout(`${baseUrl}/lessons?subject=English`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await requestJson<{ lessons: LessonItem[] }>('/lessons?subject=English');
     return data.lessons && data.lessons.length > 0 ? data.lessons : FALLBACK_LESSONS;
   } catch (err) {
     console.warn('Expo API offline fallback activated for getLessons:', err);
@@ -483,34 +608,13 @@ export async function getLessons(): Promise<LessonItem[]> {
   }
 }
 
-// 2. Fetch dashboard summary
+// 2. Fetch dashboard summary (null when the server cannot be reached — never invented numbers)
 export async function getDashboardSummary(studentId: string = 'student_001'): Promise<DashboardSummary | null> {
   try {
-    const baseUrl = getApiUrl();
-    const res = await fetchWithTimeout(`${baseUrl}/dashboard-summary/${encodeURIComponent(studentId)}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    return await requestJson<DashboardSummary>(`/dashboard-summary/${encodeURIComponent(studentId)}`);
   } catch (err) {
-    console.warn('Expo API offline fallback activated for getDashboardSummary:', err);
-    return {
-      student_id: studentId,
-      total_attempts: 12,
-      correct_attempts: 10,
-      overall_accuracy: 83.3,
-      weak_concepts_count: 1,
-      weak_concepts: [
-        {
-          concept_id: 'C2',
-          concept_name: 'Rhyming Words',
-          total_attempts: 4,
-          correct_attempts: 2,
-          incorrect_attempts: 2,
-          accuracy: 50.0,
-          status: 'Learning',
-        },
-      ],
-      total_lessons: 6,
-    };
+    console.warn('getDashboardSummary failed:', err);
+    return null;
   }
 }
 
@@ -521,204 +625,68 @@ export async function getNextQuestion(
   lessonId?: string,
   excludeQuestionIds: string[] = []
 ): Promise<NextActivityResponse | null> {
-  try {
-    const baseUrl = getApiUrl();
-    const excludeParam = excludeQuestionIds.length ? `exclude=${encodeURIComponent(excludeQuestionIds.join(','))}` : '';
-    const params = [lessonId ? `lesson_id=${encodeURIComponent(lessonId)}` : '', excludeParam].filter(Boolean).join('&');
-    const url = `${baseUrl}/next-question/${encodeURIComponent(studentId)}${params ? `?${params}` : ''}`;
-    const res = await fetchWithTimeout(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (data && data.question && excludeQuestionIds.includes(data.question.question_id)) {
-      const unattempted = FALLBACK_QUESTIONS.filter(
-        (fq) => (!lessonId || fq.lesson_id === lessonId) && !excludeQuestionIds.includes(fq.question_id)
-      );
-      if (unattempted.length > 0) {
-        return {
-          student_id: studentId,
-          activity_type: 'adaptive',
-          concept_id: unattempted[0].concept_id,
-          question: unattempted[0],
-        };
-      } else {
-        return {
-          student_id: studentId,
-          activity_type: 'lesson_completed',
-          reason: 'Awesome job! You have answered all available questions for this lesson!',
-          question: null,
-        };
-      }
-    }
-    return data;
-  } catch (err) {
-    console.warn('Expo API offline fallback activated for getNextQuestion:', err);
-    const unattempted = FALLBACK_QUESTIONS.filter((q) => {
-      const matchLesson = !lessonId || q.lesson_id === lessonId || (lessonId === '1.1' && (!q.lesson_id || q.lesson_id === '1.1'));
-      const notExcluded = !excludeQuestionIds.includes(q.question_id);
-      return matchLesson && notExcluded;
-    });
-
-    if (unattempted.length === 0) {
+  const excludeParam = excludeQuestionIds.length ? `exclude=${encodeURIComponent(excludeQuestionIds.join(','))}` : '';
+  const params = [lessonId ? `lesson_id=${encodeURIComponent(lessonId)}` : '', excludeParam].filter(Boolean).join('&');
+  // Throws when the server cannot be reached, so the screen can show a real error and a retry.
+  const data = await requestJson<NextActivityResponse>(
+    `/next-question/${encodeURIComponent(studentId)}${params ? `?${params}` : ''}`);
+  if (data && data.question && excludeQuestionIds.includes(data.question.question_id)) {
+    const unattempted = FALLBACK_QUESTIONS.filter(
+      (fq) => (!lessonId || fq.lesson_id === lessonId) && !excludeQuestionIds.includes(fq.question_id)
+    );
+    if (unattempted.length > 0) {
       return {
         student_id: studentId,
-        activity_type: 'lesson_completed',
-        reason: 'Awesome job! You have answered all available questions for this lesson!',
-        question: null,
+        activity_type: 'adaptive',
+        concept_id: unattempted[0].concept_id,
+        question: unattempted[0],
       };
     }
-
-    const q = unattempted[0];
     return {
       student_id: studentId,
-      activity_type: 'adaptive',
-      concept_id: q.concept_id,
-      question: q,
+      activity_type: 'lesson_completed',
+      reason: 'Awesome job! You have answered all available questions for this lesson!',
+      question: null,
     };
   }
+  return data;
 }
 
-// 4. Submit student answer
+// 4. Submit student answer. The server grades and saves it; on failure a real error is thrown.
+// With keepIfOffline, an answer that could not be sent is kept on the device and sent later.
 export async function submitStudentAnswer(
   studentId: string,
   questionId: string,
   studentAnswer: string,
-  lessonId?: string
+  lessonId?: string,
+  options: { keepIfOffline?: boolean } = {}
 ): Promise<AnswerResponsePayload> {
+  const key = `${studentId}|${questionId}|${studentAnswer}|${lessonId || ''}`;
+  const body = {
+    student_id: studentId,
+    question_id: questionId,
+    student_answer: studentAnswer,
+    lesson_id: lessonId,
+    client_ref: refFor(key),
+  };
   try {
-    const baseUrl = getApiUrl();
-    const res = await fetchWithTimeout(`${baseUrl}/answer`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        student_id: studentId,
-        question_id: questionId,
-        student_answer: studentAnswer,
-        lesson_id: lessonId,
-      }),
-    });
-
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.detail || `Failed to submit answer (HTTP ${res.status})`);
-    }
-
-    return await res.json();
-  } catch (err: any) {
-    console.warn('Expo API offline fallback activated for submitStudentAnswer:', err);
-
-    const EXPECTED_MAP: Record<string, string> = {
-      Q1_C1: 'grin',
-      Q2_C1: 'skip, run',
-      Q3_C1: 'jump',
-      Q1_C2: 'hurray',
-      Q2_C2: 'in',
-      Q3_C2: 'everyone',
-      Q1_C3: 'The bell rings',
-      Q2_C3: 'Grade One',
-      Q3_C3: 'School',
-      Q1_C4: 'bell',
-      Q2_C4: 'grin',
-      Q3_C4: 'hurray',
-      'Q1_L1.2_C1': 'Clap your hands and jump up once',
-      'Q2_L1.2_C1': 'Nod your head and buckle your shoe',
-      'Q3_L1.2_C1': 'five',
-      'Q1_L1.2_C2': 'knee',
-      'Q2_L1.2_C2': 'floor',
-      'Q3_L1.2_C2': 'nod',
-      'Q1_L1.2_C3': 'shoe',
-      'Q2_L1.2_C3': 'floor',
-      'Q3_L1.2_C3': 'dive',
-      'Q1_L1.2_C4': 'Blink your eyes',
-      'Q2_L1.2_C4': 'head',
-      'Q3_L1.2_C4': 'buckle',
-      'Q1_L1.3_C1': 'b',
-      'Q1_L1.3_C2': 'Aeroplane',
-      'Q1_L1.3_C3': 'The child with the card having the same sound (small letter)',
-      'Q1_L1.3_C4': 'bed',
-      'Q1_L1.4_C1': 'we',
-      'Q1_L1.4_C2': 'can',
-      'Q1_L1.4_C3': 'bat',
-      'Q1_L1.4_C4': 'man - go',
-      'Q1_L1.5_C1': '5 (a, e, i, o, u)',
-      'Q1_L1.5_C2': 'u',
-      'Q1_L1.5_C3': 'u',
-      'Q1_L1.6_C1': 'Blue',
-      'Q1_L1.6_C2': 'peeping out',
-      'Q1_L1.6_C3': 'an',
-      'Q1_L1.6_C4': 'It is a definite and unique thing in the world',
-    };
-
-    const cleanStr = (s: string) =>
-      (s || '')
-        .toLowerCase()
-        .replace(/^\s*option\s+[a-d1-4][\.\-\:\)]?\s*/i, '')
-        .replace(/^\s*\(?[a-d1-4]\)?[\.\-\:\)]\s*/i, '')
-        .replace(/^(a|an|the)\s+/i, '')
-        .replace(/[^\w\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const targetQ = FALLBACK_QUESTIONS.find((item) => item.question_id === questionId);
-    const expected = EXPECTED_MAP[questionId] || (targetQ?.options ? targetQ.options[0] : 'grin');
-
-    const sNorm = cleanStr(studentAnswer);
-    const eNorm = cleanStr(expected);
-
-    // Number word equivalence
-    const numMap: Record<string, string> = { '1': 'one', 'one': '1', 'first': '1', '2': 'two', 'two': '2', '5': '5', 'five': '5' };
-    const sWithNum = sNorm.split(' ').map((w) => numMap[w] || w).join(' ');
-    const eWithNum = eNorm.split(' ').map((w) => numMap[w] || w).join(' ');
-
-    const isCorrect =
-      sNorm === eNorm ||
-      sWithNum === eWithNum ||
-      (eNorm.length >= 3 && sNorm.includes(eNorm)) ||
-      (sNorm.length >= 3 && eNorm.includes(sNorm));
-
-    const nextQ = FALLBACK_QUESTIONS[(fallbackQuestionIndex + 1) % FALLBACK_QUESTIONS.length];
-
-    return {
-      student_id: studentId,
-      question_id: questionId,
-      correctness: isCorrect,
-      is_correct: isCorrect,
-      feedback: isCorrect
-        ? `Great job! "${studentAnswer}" is correct!`
-        : `Almost! The correct answer is "${expected}". Watch the solving video to see how it works!`,
-      mastery: {
-        accuracy: isCorrect ? 90.0 : 65.0,
-        status: isCorrect ? 'Mastered' : 'Needs Practice',
-      },
-      next_activity: {
-        activity_type: 'adaptive',
-        concept_id: nextQ.concept_id,
-        question: nextQ,
-      },
-    };
+    const data = await postWrite<AnswerResponsePayload>('/answer', body, !!options.keepIfOffline);
+    pendingRefs.delete(key);
+    return data;
+  } catch (err) {
+    if (options.keepIfOffline) pendingRefs.delete(key); // queued with its ref; the next try is a new answer
+    throw err;
   }
 }
 
 // 5. Fetch weak concepts
 export async function getWeakConcepts(studentId: string = 'student_001'): Promise<WeakConcept[]> {
   try {
-    const baseUrl = getApiUrl();
-    const res = await fetchWithTimeout(`${baseUrl}/weak-concepts/${encodeURIComponent(studentId)}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await requestJson<{ weak_concepts: WeakConcept[] }>(`/weak-concepts/${encodeURIComponent(studentId)}`);
     return data.weak_concepts || [];
   } catch (err) {
-    console.warn('Expo API offline fallback activated for getWeakConcepts:', err);
-    return [
-      {
-        concept_id: 'C2',
-        concept_name: 'Rhyming Words',
-        total_attempts: 4,
-        correct_attempts: 2,
-        incorrect_attempts: 2,
-        accuracy: 50.0,
-        status: 'Learning',
-      },
-    ];
+    console.warn('getWeakConcepts failed:', err);
+    return [];
   }
 }
 
@@ -743,6 +711,7 @@ export interface GameAttemptPayload {
   is_completed?: boolean;
   challenges?: ChallengeDetailPayload[];
   record_mastery?: boolean;
+  client_ref?: string;
 }
 
 export interface GameAttemptRecord {
@@ -789,21 +758,14 @@ export async function saveGameAttempt(payload: GameAttemptPayload): Promise<Game
     created_at: new Date().toISOString(),
   };
 
+  const body = { ...payload, client_ref: payload.client_ref || newClientRef() };
   try {
-    const baseUrl = getApiUrl();
-    const res = await fetchWithTimeout(`${baseUrl}/game/save-attempt`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      await cacheLocalGameAttempt(payload.student_id, data);
-      return data;
-    }
+    const data = await postWrite<GameAttemptRecord>('/game/save-attempt', body, true);
+    await cacheLocalGameAttempt(payload.student_id, data);
+    return data;
   } catch (err) {
-    console.warn('Backend saveGameAttempt offline or unavailable, saving to local cache:', err);
+    // Kept in the outbox (when the server could not be reached) and sent again later.
+    console.warn('Game result not saved yet, will retry:', err);
   }
 
   await cacheLocalGameAttempt(payload.student_id, fallbackRecord);
@@ -815,15 +777,11 @@ export async function getGameAttempts(
   gameId?: string
 ): Promise<GameAttemptRecord[]> {
   try {
-    const baseUrl = getApiUrl();
-    const url = gameId
-      ? `${baseUrl}/game/attempts/${encodeURIComponent(studentId)}?game_id=${encodeURIComponent(gameId)}`
-      : `${baseUrl}/game/attempts/${encodeURIComponent(studentId)}`;
-    const res = await fetchWithTimeout(url);
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.attempts)) return data.attempts;
-    }
+    const path = gameId
+      ? `/game/attempts/${encodeURIComponent(studentId)}?game_id=${encodeURIComponent(gameId)}`
+      : `/game/attempts/${encodeURIComponent(studentId)}`;
+    const data = await requestJson<{ attempts: GameAttemptRecord[] }>(path);
+    if (Array.isArray(data.attempts)) return data.attempts;
   } catch (err) {
     console.warn('Backend getGameAttempts offline, reading from local cache:', err);
   }

@@ -1,7 +1,7 @@
 """Learning session flow: start, submit answers, adapt, recover."""
 from adaptive_engine import get_next_activity
 from answer_checker import check_answer
-from database import execute_commit, now_utc
+from database import execute_commit, fetch_one, now_utc
 from get_question import get_question_record
 from mastery_engine import calculate_mastery
 from recovery_engine import get_recovery_activity
@@ -44,7 +44,8 @@ def start_session(student_id, lesson_id=None, subject=None, exclude=None):
     })
 
 
-def submit_answer(student_id, question_id, student_answer, lesson_id=None, exclude=None, source="practice"):
+def submit_answer(student_id, question_id, student_answer, lesson_id=None, exclude=None, source="practice",
+                  client_ref=None):
     record = get_question_record(question_id)
     if not record:
         return sanitize_response({
@@ -61,12 +62,17 @@ def submit_answer(student_id, question_id, student_answer, lesson_id=None, exclu
         })
 
     is_correct = check_answer(student_answer, record["expected_answer"], record.get("options"))
-    execute_commit(
-        "INSERT INTO attempts (student_id, question_id, student_answer, is_correct, attempt_time, source) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (student_id, question_id, str(student_answer), 1 if is_correct else 0, now_utc(), source),
-    )
-    touch_student(student_id)
+    # A request the app re-sends (network retry, double tap) carries the same client_ref and is saved once.
+    saved = fetch_one("SELECT is_correct FROM attempts WHERE client_ref = ?", (client_ref,)) if client_ref else None
+    if saved:
+        is_correct = bool(saved[0])
+    else:
+        execute_commit(
+            "INSERT INTO attempts (student_id, question_id, student_answer, is_correct, attempt_time, source, "
+            "client_ref) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (student_id, question_id, str(student_answer), 1 if is_correct else 0, now_utc(), source, client_ref),
+        )
+        touch_student(student_id)
     mastery = calculate_mastery(student_id, record["concept_id"])
 
     next_activity = None

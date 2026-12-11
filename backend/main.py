@@ -48,6 +48,8 @@ class AnswerRequest(BaseModel):
     student_answer: str
     lesson_id: Optional[str] = None
     exclude: Optional[List[str]] = None
+    # Unique id the app creates per answer, so a retried/double-sent request is saved only once.
+    client_ref: Optional[str] = Field(None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 class SpeechRequest(BaseModel):
@@ -84,6 +86,7 @@ class GameAttemptRequest(BaseModel):
     is_completed: bool = True
     challenges: Optional[List[ChallengeDetail]] = None
     record_mastery: bool = False
+    client_ref: Optional[str] = Field(None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 # ----------------------------------------------------------------- health & curriculum
@@ -189,7 +192,7 @@ def answer(body: AnswerRequest):
     if not get_question_record(body.question_id):
         raise HTTPException(status_code=404, detail="Question not found.")
     return submit_answer(body.student_id, body.question_id, body.student_answer, lesson_id=body.lesson_id,
-                         exclude=body.exclude)
+                         exclude=body.exclude, client_ref=body.client_ref)
 
 
 @app.get("/mastery/{student_id}/{concept_id}")
@@ -216,9 +219,8 @@ def speech_answer(body: SpeechAnswerRequest):
 
 @app.get("/dashboard-summary/{student_id}")
 def dashboard_summary(student_id: str):
-    row = fetch_one("SELECT COUNT(*), COALESCE(SUM(is_correct), 0) FROM attempts WHERE student_id = ?",
-                    (student_id,))
-    total, correct = row[0], row[1]
+    # Same rule as /students/{id}/performance: practice answers + homework/quiz/test questions, each counted once.
+    correct, total = services.accuracy_totals([student_id])[student_id]
     weak = get_weak_concepts(student_id)
     activity = get_next_activity(student_id)
     student = services.get_student_row(student_id)
@@ -255,7 +257,8 @@ def game_save_attempt(body: GameAttemptRequest):
     record = save_game_attempt(body.student_id, body.game_id, lesson_id=body.lesson_id, score=body.score,
                                stars=body.stars, completed_challenges=body.completed_challenges,
                                total_challenges=body.total_challenges, is_completed=body.is_completed,
-                               details=details, record_mastery=body.record_mastery, level=body.level)
+                               details=details, record_mastery=body.record_mastery, level=body.level,
+                               client_ref=body.client_ref)
     return sanitize_response({"success": True, **record})
 
 

@@ -11,6 +11,7 @@ is seeded, so every engine and test can rely on the tables being present.
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -299,43 +300,105 @@ class _LibsqlConnection:
         return getattr(self._connection, name)
 
 
-def get_connection():
+def _open_connection():
     if USE_REMOTE_DB:
         import libsql  # only needed for hosted storage
         return _LibsqlConnection(libsql.connect(database=REMOTE_DB_URL, auth_token=REMOTE_DB_TOKEN))
     return sqlite3.connect(DB_NAME, timeout=30)
 
 
-def fetch_one(query, params=()):
-    connection = get_connection()
+class _PooledConnection:
+    """One long-lived connection per worker thread, reused by every query.
+
+    Opening a connection for every statement was the main cost of each request (and with hosted
+    storage every open is a network handshake). Callers still call close(): here that only ends
+    any transaction left open (rolled back, so a failed request never leaves locks or half-written
+    data behind); the underlying connection stays open for the next query on this thread."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def close(self):
+        try:
+            if getattr(self._raw, "in_transaction", False):
+                self._raw.rollback()
+        except Exception:
+            _local.__dict__.pop("conn", None)  # broken connection: open a fresh one next time
+
+    def cursor(self):
+        return self._raw.cursor()
+
+    def execute(self, *args):
+        return self._raw.execute(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+_local = threading.local()
+
+
+def get_connection():
+    conn = getattr(_local, "conn", None)
+    if conn is not None and getattr(_local, "target", None) == (DB_NAME, USE_REMOTE_DB):
+        return conn
+    conn = _PooledConnection(_open_connection())
+    _local.conn, _local.target = conn, (DB_NAME, USE_REMOTE_DB)
+    return conn
+
+
+def _is_dead_connection(exc):
+    text = str(exc).lower()
+    return isinstance(exc, sqlite3.ProgrammingError) and "closed" in text or any(
+        word in text for word in ("stream", "connection closed", "connection reset", "broken pipe", "not open"))
+
+
+def _run(fn):
+    """Run fn(connection). If the reused connection has gone stale (hosted storage can drop idle
+    connections), open a fresh one and retry once."""
     try:
-        cursor = connection.cursor()
-        cursor.execute(query, params)
-        return cursor.fetchone()
-    finally:
-        connection.close()
+        return fn(get_connection())
+    except Exception as exc:
+        if not _is_dead_connection(exc):
+            raise
+        _local.__dict__.pop("conn", None)
+        return fn(get_connection())
+
+
+def fetch_one(query, params=()):
+    def go(connection):
+        try:
+            cursor = connection.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return rows[0] if rows else None
+        finally:
+            connection.close()
+    return _run(go)
 
 
 def fetch_all(query, params=()):
-    connection = get_connection()
-    try:
-        cursor = connection.cursor()
-        cursor.execute(query, params)
-        return cursor.fetchall()
-    finally:
-        connection.close()
+    def go(connection):
+        try:
+            cursor = connection.cursor()
+            cursor.execute(query, params)
+            return cursor.fetchall()
+        finally:
+            connection.close()
+    return _run(go)
 
 
 def fetch_dicts(query, params=()):
     """Like fetch_all but returns a list of dicts keyed by column name."""
-    connection = get_connection()
-    try:
-        cursor = connection.cursor()
-        cursor.execute(query, params)
-        names = [d[0] for d in cursor.description or ()]
-        return [dict(zip(names, row)) for row in cursor.fetchall()]
-    finally:
-        connection.close()
+    def go(connection):
+        try:
+            cursor = connection.cursor()
+            cursor.execute(query, params)
+            names = [d[0] for d in cursor.description or ()]
+            return [dict(zip(names, row)) for row in cursor.fetchall()]
+        finally:
+            connection.close()
+    return _run(go)
 
 
 def fetch_dict(query, params=()):
@@ -344,15 +407,16 @@ def fetch_dict(query, params=()):
 
 
 def execute_commit(query, params=()):
-    """Execute a write statement and return the new row id."""
-    connection = get_connection()
-    try:
-        cursor = connection.cursor()
-        cursor.execute(query, params)
-        connection.commit()
-        return cursor.lastrowid
-    finally:
-        connection.close()
+    """Execute a write statement, commit it, and return the new row id."""
+    def go(connection):
+        try:
+            cursor = connection.cursor()
+            cursor.execute(query, params)
+            connection.commit()
+            return cursor.lastrowid
+        finally:
+            connection.close()
+    return _run(go)
 
 
 def _migrate(cursor):
@@ -371,13 +435,24 @@ def _migrate(cursor):
         "game_attempts": {"level": "INTEGER DEFAULT 1"},
         "quizzes": {"quiz_type": "TEXT DEFAULT 'quiz'", "lesson_id": "TEXT"},
         "quiz_questions": {"source_question_id": "TEXT", "concept_id": "TEXT"},
-        "quiz_submissions": {"correct_count": "INTEGER", "total_questions": "INTEGER"},
+        "quiz_submissions": {"correct_count": "INTEGER", "total_questions": "INTEGER", "client_ref": "TEXT"},
     }
+    additions["attempts"]["client_ref"] = "TEXT"
+    additions["game_attempts"]["client_ref"] = "TEXT"
     for table, cols in additions.items():
         existing = columns(table)
         for col, decl in cols.items():
             if col not in existing:
                 cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+    # A submission sent twice (double tap, network retry, offline re-send) carries the same client_ref
+    # and is stored only once.
+    for table in ("attempts", "quiz_submissions", "game_attempts"):
+        cursor.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_client_ref ON {table}(client_ref) "
+                       "WHERE client_ref IS NOT NULL")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_quiz_submissions_student ON quiz_submissions(student_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_assignment_targets_student ON assignment_targets(student_id)")
+    _backfill_quiz_counts(cursor)
 
     # Preserve existing single-teacher links in the many-to-many table (idempotent).
     cursor.execute(
@@ -385,6 +460,27 @@ def _migrate(cursor):
         "SELECT teacher_id, student_id, roll_no, COALESCE(created_at, CURRENT_TIMESTAMP) FROM students "
         "WHERE teacher_id IS NOT NULL AND teacher_id != ''"
     )
+
+
+def _backfill_quiz_counts(cursor):
+    """Quiz submissions saved before correct_count/total_questions existed: grade the stored answers
+    once against the quiz's questions and store the real counts (nothing is estimated)."""
+    from answer_checker import check_answer
+
+    cursor.execute("SELECT submission_id, quiz_id, answers FROM quiz_submissions "
+                   "WHERE correct_count IS NULL OR total_questions IS NULL")
+    pending = cursor.fetchall()
+    for submission_id, quiz_id, answers in pending:
+        cursor.execute("SELECT id, options, correct_answer FROM quiz_questions WHERE quiz_id = ?", (quiz_id,))
+        questions = cursor.fetchall()
+        given = json.loads(answers or "{}")
+        correct = 0
+        for qid, options, correct_answer in questions:
+            value = given.get(str(qid))
+            if value and check_answer(value, correct_answer, json.loads(options or "[]")):
+                correct += 1
+        cursor.execute("UPDATE quiz_submissions SET correct_count = ?, total_questions = ? WHERE submission_id = ?",
+                       (correct, len(questions), submission_id))
 
 
 def _seed_content(cursor):
@@ -449,15 +545,31 @@ def _seed_content(cursor):
     )
 
 
+# Bump when SCHEMA/_migrate change. A database already at this version skips the schema and
+# migration work on startup (each step is a network round trip with hosted storage).
+SCHEMA_VERSION = "2026-12-accuracy-1"
+
+
 def init_db():
     connection = get_connection()
     try:
         cursor = connection.cursor()
         if not USE_REMOTE_DB:
             cursor.execute("PRAGMA journal_mode=WAL")
+        current = None
+        try:
+            cursor.execute("SELECT key, value FROM meta WHERE key IN ('schema_version', 'content_version')")
+            current = dict(cursor.fetchall())
+        except Exception:
+            current = None  # brand-new database: no meta table yet
+        from content import CONTENT_VERSION
+        if current and current.get("schema_version") == SCHEMA_VERSION and current.get("content_version") == CONTENT_VERSION:
+            return
         cursor.executescript(SCHEMA)
         _migrate(cursor)
         _seed_content(cursor)
+        cursor.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (SCHEMA_VERSION,))
         connection.commit()
     finally:
         connection.close()

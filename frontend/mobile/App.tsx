@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BackHandler, SafeAreaView, StatusBar, StyleSheet } from 'react-native';
-import { initApiUrl } from './src/config/api';
+import { BackHandler, Platform, SafeAreaView, StatusBar, StyleSheet } from 'react-native';
+import { flushOutbox, initApiUrl } from './src/config/api';
 import { Assignment, Student, StudentApi, Teacher, TeacherAuthApi } from './src/config/platformApi';
 import { Session, clearSession, loadSession, saveSession } from './src/state/session';
 import { Colors } from './src/theme/colors';
@@ -65,10 +65,19 @@ export default function App() {
   const reset = useCallback((r: Route) => setStack([r]), []);
   const openSettings = () => setSettingsVisible(true);
 
+  // When the connection comes back (web), send any work that was kept on the device.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const onOnline = () => { flushOutbox(); };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
+
   // Restore a saved session and refresh it from the server when possible.
   useEffect(() => {
     (async () => {
       await initApiUrl();
+      flushOutbox(); // send answers / game results saved on this device while offline
       const saved = await loadSession();
       if (saved?.role === 'student') {
         setSession(saved);
