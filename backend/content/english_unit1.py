@@ -67,6 +67,7 @@ CONCEPTS = [
 ]
 
 MCQ, SA, VOICE = "Multiple Choice", "Short Answer", "Voice Answer"
+WORKBOOK = "Workbook"  # answered on a workbook page in the app; not used by the homework/quiz builder
 
 # (question_id, concept_id, question, type, expected, hint, difficulty, options, video)
 QUESTIONS = [
@@ -96,6 +97,16 @@ QUESTIONS = [
      "grin", "It begins with 'g'.", "Easy", ["grin", "grip", "green", "gift"], V_FIRST_DAY),
     ("Q3_C4", "C4", "Write the happy word the children shout in the poem.", SA,
      "hurray", "h _ r r a y", "Medium", None, V_FIRST_DAY),
+    # Unit 1 workbook pages (Unit1WorkbookPractice.tsx). The page is checked in the app and the
+    # result is recorded against these ids, so workbook answers count towards progress and mastery.
+    ("Q7_L1.1_C2", "C2", "Workbook Exercise 1: Match the action words to their meanings.", WORKBOOK,
+     "grin-smile,walk-feet,bell-rings,school-learn", "grin goes with smile.", "Easy", None, V_FIRST_DAY),
+    ("Q8_L1.1_C3", "C3", "Workbook Exercise 2: When the bell rings, I go ___.", WORKBOOK,
+     "in", "Where do children go when the bell rings?", "Easy", None, V_FIRST_DAY),
+    ("Q11_L1.1_C4", "C4", "Workbook Exercise 4: What is happening in the picture?", WORKBOOK,
+     "A big smile", "Look at the children's faces.", "Easy", None, V_FIRST_DAY),
+    ("Q9_L1.1_C3", "C3", "Workbook Exercise 5: Number the daily school events in the order they happen in the poem.",
+     WORKBOOK, "2, 1, 3", "What happens first in the morning?", "Medium", None, V_FIRST_DAY),
 
     # ---- 1.2 Clap Your Hands ----
     ("Q1_L1.2_C1", "L1.2_C1", "What action should you do when the rhyme says 'one'?", MCQ,

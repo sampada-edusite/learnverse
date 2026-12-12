@@ -26,7 +26,14 @@ def storage_info():
     if USE_REMOTE_DB:
         host = REMOTE_DB_URL.split("://", 1)[-1].split("/", 1)[0]
         return {"backend": "turso", "persistent": True, "host": host}
-    return {"backend": "sqlite", "persistent": not DB_NAME.startswith(("/tmp", "\tmp")), "path": os.path.basename(DB_NAME)}
+    persistent = not DB_NAME.startswith(("/tmp", "\tmp")) and not os.environ.get("VERCEL")
+    info = {"backend": "sqlite", "persistent": persistent, "path": os.path.basename(DB_NAME)}
+    if not persistent:
+        # Serverless instances each get their own temporary copy of this file: accounts and progress
+        # saved on one instance are missing on the others and are lost when an instance restarts.
+        info["warning"] = ("Temporary storage: set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN so every server "
+                           "instance shares one permanent database.")
+    return info
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (

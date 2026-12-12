@@ -5,7 +5,7 @@ Bump CONTENT_VERSION whenever content changes; the database re-seeds
 """
 from . import english_unit1, maths, marathi
 
-CONTENT_VERSION = "2026.11.05.1"
+CONTENT_VERSION = "2026.12.12.1"
 
 SUBJECTS = [
     {"subject": "English", "title": "English", "title_local": "इंग्रजी", "icon": "📖",
