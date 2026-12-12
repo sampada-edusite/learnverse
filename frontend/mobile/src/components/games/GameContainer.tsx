@@ -226,24 +226,18 @@ export const GameContainer: React.FC<GameContainerProps> = ({
       };
 
       // Persist game attempt to backend and local storage
+      // Each challenge is recorded with what the child actually did: correct only when solved on the
+      // first try (100 points; 75 / 50 mean a 2nd / 3rd+ try). Only challenges linked to a real
+      // curriculum question (questionId) count towards mastery; others are saved with the game round only.
       const challengesPayload = activeGame.challenges.map((ch, idx) => {
-        let qId = ch.questionId;
-        let cId = ch.conceptId;
-        let expectedWord = ch.options.find((o) => o.isCorrect)?.text.toLowerCase() || '';
-        if (!qId) {
-          if (idx === 0) { qId = 'Q3_C1'; cId = 'C1'; expectedWord = 'jump'; }
-          else if (idx === 1) { qId = 'Q1_C2'; cId = 'C2'; expectedWord = 'hurray'; }
-          else if (idx === 2) { qId = 'Q2_C2'; cId = 'C2'; expectedWord = 'in'; }
-          else if (idx === 3) { qId = 'Q1_C4'; cId = 'C4'; expectedWord = 'bell'; }
-        }
-
+        const points = challengePoints[ch.id] ?? 0;
         return {
           challenge_index: idx,
-          question_id: qId,
-          concept_id: cId,
-          student_answer: expectedWord,
-          is_correct: true,
-          attempts_count: 1,
+          question_id: ch.questionId || null,
+          concept_id: ch.conceptId || null,
+          student_answer: ch.options.find((o) => o.isCorrect)?.text.toLowerCase() || '',
+          is_correct: points === 100,
+          attempts_count: points === 100 ? 1 : points === 75 ? 2 : 3,
         };
       });
 
