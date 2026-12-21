@@ -77,7 +77,7 @@ def submit_answer(student_id, question_id, student_answer, lesson_id=None, exclu
 
     next_activity = None
     if not is_correct:
-        recovery = get_recovery_activity(student_id, record["concept_id"])
+        recovery = get_recovery_activity(student_id, record["concept_id"], exclude=exclude)
         if recovery["recovery_needed"] and recovery["question"]:
             next_activity = {
                 "activity_type": "recovery",
@@ -87,6 +87,7 @@ def submit_answer(student_id, question_id, student_answer, lesson_id=None, exclu
                 "recovery_type": recovery["recovery_type"],
                 "hint": recovery.get("hint"),
                 "question": recovery["question"],
+                "recommendation": recovery.get("recommendation"),
             }
     if next_activity is None:
         next_activity = _activity_payload(get_next_activity(student_id, lesson_id=lesson_id, exclude=exclude))

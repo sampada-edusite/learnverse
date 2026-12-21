@@ -23,6 +23,9 @@ class LearnerModel:
             raise ValueError("Model artifact was trained with a different feature set; retrain it.")
         self.version = artifact["version"]
         self.data_source = artifact.get("data_source", "unknown")
+        self.algorithm = artifact.get("algorithm", "logistic_regression")
+        self.dataset_label = artifact.get("dataset_label", self.data_source)
+        self.test_metrics = artifact.get("test_metrics")
         self.mean = artifact["scaler_mean"]
         self.scale = [s if s else 1.0 for s in artifact["scaler_scale"]]
         self.coef = artifact["coef"]

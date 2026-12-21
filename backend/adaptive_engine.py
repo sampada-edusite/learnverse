@@ -11,16 +11,18 @@ Priority: weakest 'Needs Practice' concept, then weakest 'Learning' concept,
 then the first concept not yet attempted ('introduce' for a brand-new learner,
 'progress' once everything attempted is mastered).
 """
+import logging
 import time
 
 from database import fetch_all, fetch_dict, fetch_dicts
 from get_question import to_student_payload
-from ml.curriculum import load_attempts, load_concepts, load_questions
-from ml.features import LearnerState, parse_time
+from ml.curriculum import concept_with_questions, load_concepts, load_learner_state, load_questions
 from ml.model import get_model
-from ml.recommender import choose_activity
+from ml.recommender import choose_activity, concept_readiness
 from question_selector import get_question_for_mastery
 from weak_concept_detector import concept_stats
+
+log = logging.getLogger("learnverse.adaptive")
 
 REASONS = {
     "introduce": "Student has no previous attempts.",
@@ -63,18 +65,24 @@ def _concepts_in_scope(lesson_ids):
     )
 
 
-def learner_state(student_id):
-    """Replay a learner's stored attempts into the model's running state."""
-    questions = load_questions()
-    state = LearnerState()
-    for row in load_attempts(student_id):
-        meta = questions.get(row["question_id"])
-        if meta:
-            state.update(meta, row["is_correct"], when=parse_time(row["attempt_time"]))
-    return state
+learner_state = load_learner_state  # kept for existing callers (homework_ai, tests)
 
 
-def _question_payload(question_id):
+def predicted_readiness(student_id, concept_id, state=None):
+    """Model estimate (0-1) that the learner can now answer a typical question of the concept, or None."""
+    model = get_model()
+    concept, _ = concept_with_questions(concept_id)
+    if model is None or concept is None:
+        return None
+    try:
+        state = state if state is not None else load_learner_state(student_id)
+        return round(concept_readiness(model, state, concept, now=time.time()), 3)
+    except Exception:  # noqa: BLE001 - a prediction problem must never break the learner's request
+        log.exception("readiness prediction failed for %s/%s", student_id, concept_id)
+        return None
+
+
+def question_payload(question_id):
     row = fetch_dict(
         "SELECT q.question_id, q.concept_id, q.question, q.question_type, q.options, q.hint, q.difficulty, "
         "q.solving_video_url, q.solving_video_title, c.lesson_id FROM questions q "
@@ -98,7 +106,7 @@ def _ml_next_activity(model, student_id, lesson_ids, exclude):
         qs.sort(key=lambda q: (q["sort_order"], q["question_id"]))
 
     stats = {s["concept_id"]: s for s in concept_stats(student_id, lesson_ids)}
-    state = learner_state(student_id)
+    state = load_learner_state(student_id)
     choice = choose_activity(model, state, concepts, questions_by_concept, exclude=exclude, now=time.time())
 
     if choice is None:
@@ -132,11 +140,12 @@ def _ml_next_activity(model, student_id, lesson_ids, exclude):
         "concept_name": all_concepts.get(cid, {}).get("name"),
         "mastery_status": status,
         "reason": reason,
-        "question": _question_payload(choice["question"]["question_id"]),
+        "question": question_payload(choice["question"]["question_id"]),
         "recommendation": {
             "engine": "ml",
             "model_version": model.version,
             "model_data_source": model.data_source,
+            "cold_start": choice["kind"] == "introduce",
             "concept_readiness": round(choice["readiness"], 3),
             "predicted_success": round(choice["predicted_success"], 3),
         },
@@ -146,9 +155,16 @@ def _ml_next_activity(model, student_id, lesson_ids, exclude):
 def get_next_activity(student_id, lesson_id=None, subject=None, class_level=None, exclude=None):
     lesson_ids = scoped_lesson_ids(lesson_id, subject, class_level)
     model = get_model()
+    fallback_reason = "model artifact unavailable"
     if model is not None:
-        return _ml_next_activity(model, student_id, lesson_ids, exclude)
-    return _rule_based_next_activity(student_id, lesson_ids, exclude)
+        try:
+            return _ml_next_activity(model, student_id, lesson_ids, exclude)
+        except Exception:  # noqa: BLE001 - keep the child learning even if inference fails
+            log.exception("ML recommendation failed for %s; using rule fallback", student_id)
+            fallback_reason = "model prediction failed"
+    activity = _rule_based_next_activity(student_id, lesson_ids, exclude)
+    activity["recommendation"] = {"engine": "rules", "fallback_reason": fallback_reason}
+    return activity
 
 
 def _rule_based_next_activity(student_id, lesson_ids, exclude):

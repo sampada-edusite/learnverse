@@ -4,6 +4,10 @@ import sqlite3
 import sys
 from weak_concept_detector import get_weak_concepts
 from mastery_engine import DB_NAME
+from ml.model import get_model
+from ml.recommender import MASTERY_READINESS
+
+ML = get_model() is not None  # with a model the ML decision is checked, otherwise the original rules
 
 # Force UTF-8 standard output encoding for Windows compatibility
 if hasattr(sys.stdout, "reconfigure"):
@@ -113,11 +117,18 @@ def run_tests():
         print("\n--- Test 5: Multiple concepts sorting order ---")
         weak_multi = get_weak_concepts("test_multi_acc")
         print(f"Weak concepts count: {len(weak_multi)}")
-        assert len(weak_multi) == 2, "Expected 2 weak concepts (C3 and C2)"
-        
-        # Verify order: 25.0% (C3) before 75.0% (C2)
-        assert weak_multi[0]["concept_id"] == "C3" and weak_multi[0]["accuracy"] == 25.0
-        assert weak_multi[1]["concept_id"] == "C2" and weak_multi[1]["accuracy"] == 75.0
+        if ML:
+            # Model-driven: every listed concept is rated below MASTERY_READINESS, least ready first,
+            # and both concepts below the mastery threshold (C3 25%, C2 75%) are among them.
+            readiness = [w["predicted_readiness"] for w in weak_multi]
+            assert all(r < MASTERY_READINESS for r in readiness), weak_multi
+            assert readiness == sorted(readiness), weak_multi
+            assert {"C3", "C2"} <= {w["concept_id"] for w in weak_multi}, weak_multi
+        else:
+            assert len(weak_multi) == 2, "Expected 2 weak concepts (C3 and C2)"
+            # Verify order: 25.0% (C3) before 75.0% (C2)
+            assert weak_multi[0]["concept_id"] == "C3" and weak_multi[0]["accuracy"] == 25.0
+            assert weak_multi[1]["concept_id"] == "C2" and weak_multi[1]["accuracy"] == 75.0
         print("✅ PASS: Weak concepts properly sorted from weakest to strongest.")
 
         print("\n==================================================")

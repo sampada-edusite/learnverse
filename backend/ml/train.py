@@ -23,13 +23,15 @@ from datetime import datetime, timezone
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, brier_score_loss, log_loss, roc_auc_score
+from sklearn.metrics import (accuracy_score, brier_score_loss, confusion_matrix, f1_score, log_loss,
+                             precision_score, recall_score, roc_auc_score)
 from sklearn.preprocessing import StandardScaler
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ml.curriculum import load_attempts, load_concepts, load_questions  # noqa: E402
+from ml.curriculum import (is_fixture_student, load_attempts, load_concepts, load_questions,  # noqa: E402
+                           load_registered_students)
 from ml.features import FEATURE_NAMES, LearnerState, parse_time, question_features  # noqa: E402
 from ml.model import ARTIFACT_DIR, LearnerModel  # noqa: E402
 from ml.recommender import choose_activity  # noqa: E402
@@ -44,10 +46,12 @@ SEED = 2026
 # ----------------------------------------------------------------------------- data
 
 def real_rows(questions):
+    """Answers from real learner accounts; test fixtures and orphan ids are left out."""
+    registered = load_registered_students()
     rows = []
     for r in load_attempts():
-        if str(r["student_id"]).startswith("test_"):
-            continue  # unit-test fixtures
+        if is_fixture_student(r["student_id"]) or r["student_id"] not in registered:
+            continue
         if r["question_id"] not in questions:
             continue
         rows.append({"student_id": r["student_id"], "question_id": r["question_id"],
@@ -107,12 +111,47 @@ def ece(y, p, bins=10):
     return err
 
 
-def metrics(y, p):
+def metrics(y, p, threshold=0.5):
+    """Ranking, calibration and classification metrics (class = 'answers correctly')."""
     p = np.clip(p, 1e-6, 1 - 1e-6)
-    return {"auc": round(float(roc_auc_score(y, p)), 4), "log_loss": round(float(log_loss(y, p)), 4),
+    pred = (p >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
+    two_classes = len(set(np.asarray(y).tolist())) == 2
+    return {"auc": round(float(roc_auc_score(y, p)), 4) if two_classes else None,
+            "log_loss": round(float(log_loss(y, p, labels=[0, 1])), 4),
             "brier": round(float(brier_score_loss(y, p)), 4),
-            "accuracy": round(float(accuracy_score(y, p >= 0.5)), 4), "ece": round(float(ece(y, p)), 4),
+            "accuracy": round(float(accuracy_score(y, pred)), 4),
+            "precision": round(float(precision_score(y, pred, zero_division=0)), 4),
+            "recall": round(float(recall_score(y, pred, zero_division=0)), 4),
+            "f1": round(float(f1_score(y, pred, zero_division=0)), 4),
+            "confusion_matrix": {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)},
+            "ece": round(float(ece(y, p)), 4),
+            "mean_predicted": round(float(p.mean()), 4), "observed_rate": round(float(np.mean(y)), 4),
             "n": int(len(y))}
+
+
+def bootstrap_auc(y, p, groups, n_boot=1000, seed=SEED):
+    """95% interval for AUC, resampling whole learners (attempts of one learner are not independent)."""
+    rng = np.random.default_rng(seed)
+    learners = np.unique(groups)
+    idx = {g: np.flatnonzero(groups == g) for g in learners}
+    aucs = []
+    for _ in range(n_boot):
+        take = np.concatenate([idx[g] for g in rng.choice(learners, size=len(learners), replace=True)])
+        if len(set(y[take].tolist())) == 2:
+            aucs.append(roc_auc_score(y[take], p[take]))
+    if not aucs:
+        return None
+    lo, hi = np.percentile(aucs, [2.5, 97.5])
+    return [round(float(lo), 4), round(float(hi), 4)]
+
+
+def print_metrics(name, m):
+    auc = f"{m['auc']:.4f}" if m["auc"] is not None else "  n/a "
+    cm = m["confusion_matrix"]
+    print(f"  {name:52s} AUC={auc}  logloss={m['log_loss']:.4f}  acc={m['accuracy']:.4f}  "
+          f"P={m['precision']:.4f}  R={m['recall']:.4f}  F1={m['f1']:.4f}  ECE={m['ece']:.4f}  "
+          f"CM[tn={cm['tn']} fp={cm['fp']} fn={cm['fn']} tp={cm['tp']}]")
 
 
 # ----------------------------------------------------------------------------- policy simulation
@@ -235,16 +274,42 @@ def main(argv=None):
         "baseline: question difficulty/type only": metrics(y[te], p_item),
         "baseline: global average": metrics(y[te], np.full(te.sum(), y[fit].mean())),
     }
-    print("\nHeld-out test learners:")
+    print(f"\nHeld-out test learners ({source} data):")
     for name, m in evaluation.items():
-        print(f"  {name:52s} AUC={m['auc']:.4f}  logloss={m['log_loss']:.4f}  brier={m['brier']:.4f}  "
-              f"acc={m['accuracy']:.4f}  ECE={m['ece']:.4f}")
+        print_metrics(name, m)
+
+    # External check on real learners. When the model is trained on simulated data, every real
+    # answer is unseen data, so this is the only evidence about real children in the report.
+    real_check = None
+    if source == "simulated" and real:
+        Xr, yr, gr, rule_r = build_features(real, questions, priors, global_p)
+        p_real = lr.predict_proba(scaler.transform(Xr))[:, 1]
+        real_check = {
+            "note": ("Real learner answers, never used for training. Small sample: treat as a sanity "
+                     "check, not as a reliable estimate."),
+            "attempts": int(len(yr)), "learners": int(len(np.unique(gr))),
+            # QA scripts and demo accounts tend to answer everything wrong; many such learners mean
+            # the "real" data is not real classroom performance.
+            "learners_with_no_correct_answer": int(sum(1 for g in np.unique(gr) if yr[gr == g].sum() == 0)),
+            "auc_95ci_by_learner_bootstrap": bootstrap_auc(yr, p_real, gr),
+            "metrics": {
+                "logistic_regression (deployed)": metrics(yr, p_real),
+                "baseline: old rule signal (concept accuracy so far)": metrics(yr, rule_r),
+                "baseline: question difficulty/type only": metrics(yr, item_only.predict_proba(Xr[:, diff_cols])[:, 1]),
+                "baseline: global average": metrics(yr, np.full(len(yr), y[fit].mean())),
+            },
+        }
+        print(f"\nReal-learner check ({real_check['attempts']} answers from {real_check['learners']} learners, "
+              f"not used for training; AUC 95% CI {real_check['auc_95ci_by_learner_bootstrap']}):")
+        for name, m in real_check["metrics"].items():
+            print_metrics(name, m)
 
     version = f"{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{source}"
     artifact = {
         "version": version,
         "algorithm": "logistic_regression",
         "data_source": source,
+        "dataset_label": "real learner answers" if source == "real" else "simulated development dataset",
         "feature_names": FEATURE_NAMES,
         "scaler_mean": scaler.mean_.tolist(),
         "scaler_scale": scaler.scale_.tolist(),
@@ -276,6 +341,9 @@ def main(argv=None):
     report = {
         "version": version,
         "data_source": source,
+        "dataset_label": ("REAL learner answers from the LearnVerse database" if source == "real" else
+                          "SIMULATED development dataset (virtual learners on the real curriculum); "
+                          "NOT real student performance"),
         "data": {"attempts": len(rows), "learners": len({r["student_id"] for r in rows}),
                  "real_attempts_available": len(real), "real_learners_available": real_students,
                  "min_real_attempts_required": MIN_REAL_ATTEMPTS, "min_real_learners_required": MIN_REAL_STUDENTS,
@@ -285,6 +353,7 @@ def main(argv=None):
         "model_selection_val_log_loss_by_C": selection,
         "selected_C": best_c,
         "test_metrics": evaluation,
+        "real_data_check": real_check,
         "inference_check_max_abs_diff": max_abs,
         "standardised_coefficients": {k: round(float(v), 4) for k, v in weights},
         "policy_simulation": policy,

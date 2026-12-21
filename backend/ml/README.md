@@ -1,20 +1,22 @@
-# LearnVerse ML recommendation model
+# LearnVerse ML adaptive-learning model
 
-This folder replaces the rule-based "what next?" logic with a trained model. Mastery tracking
-(`mastery_engine.py`, 80% / 50% thresholds) and all progress data are unchanged; the model only
-decides **which concept and which question** a learner gets next.
+A trained model makes the adaptive-learning decisions. Rule logic runs only as a safety fallback,
+when no valid model artifact is available or a prediction fails.
 
-> **Important limitation.** When this was built the database held only 2 real answer attempts,
-> so the shipped model (`artifacts/learner_model.json`, version `20261114142159-simulated`) was
-> trained on **simulated learners** working through the real curriculum. The numbers below show
-> the pipeline works and beats the old rules *inside the simulation*; they are **not** evidence
-> about real children. Retrain on real data (see "Retraining") once enough attempts exist.
+> **Important limitation: no real classroom data yet.** The shipped model
+> (`artifacts/learner_model.json`, version `20261221110845-simulated`) was trained on a
+> **simulated development dataset**: virtual learners working through the real curriculum.
+> Its test numbers show that the pipeline works and that it beats the old rules *inside the
+> simulation*. They are **not** evidence about real children. The local database holds 236 answers
+> from 52 learner accounts, and most of them are QA/test traffic (see "Real-learner check"), so
+> there is no usable real data to train or validate on yet. Retrain (see "Retraining") once real
+> classroom data exists. The script switches to real data automatically.
 
 ## What the model predicts
 
-For a learner and a candidate question, the model predicts **P(learner answers correctly)**. It is
-a logistic regression (knowledge-tracing style, similar in spirit to Performance Factors
-Analysis) over 23 features computed from the learner's history *before* the question:
+For a learner and a candidate question, the model predicts **P(learner answers correctly)**.
+The model is a logistic regression (knowledge-tracing style, similar in spirit to Performance
+Factors Analysis). It uses 23 features computed from the learner's history *before* the question:
 
 | Group | Features |
 |---|---|
@@ -23,105 +25,143 @@ Analysis) over 23 features computed from the learner's history *before* the ques
 | This question | Easy / Medium / Hard, multiple choice, guess rate (1/options), seen before, last result on it |
 | Content | subject, Std 1/2, learned population difficulty of the concept |
 
-Feature code lives in `features.py` and is shared by training and live inference, so the two
-cannot drift apart. Inference is pure Python (a dot product); the API needs no extra packages.
+The feature code in `features.py` is shared by training and live inference, so the two cannot
+drift apart. Inference is a pure-Python dot product, so the API needs no extra packages.
 
-## How recommendations are made (`recommender.py`)
+## Decisions driven by the model (`recommender.py`)
 
-1. **Concept readiness** = predicted P(correct) on a reference Medium, non-guessable question of
-   that concept.
-2. A brand-new learner starts with the first concept and an Easy question (cold start).
-3. Otherwise every practised concept competes with the next unpractised concept in curriculum
-   order; the **least ready** one is chosen.
-4. Within that concept, the unseen question whose predicted success is closest to **70%** is served.
-5. The action label / reason shown to the child still comes from the existing mastery status.
+**Concept readiness** = predicted P(correct) on a reference Medium, non-guessable question of the
+concept. It is the model's estimate of how well the learner knows the concept now.
 
-If the model file is missing or invalid, `adaptive_engine.py` falls back to the original rule
-engine automatically. `GET /ml/status` shows which engine is active; `GET /next-question/...` and
-`POST /answer` responses now include an extra `recommendation` object (engine, model version,
-readiness, predicted success). Existing fields are unchanged.
+| Decision | Where | ML behaviour | Rule fallback (no model) |
+|---|---|---|---|
+| Next activity / question | `adaptive_engine.get_next_activity` → `/next-question`, `/answer`, `/dashboard-summary` | Practised concepts compete with the next new concept; the **least ready** wins. Inside it, the unseen question whose predicted success is closest to **70%** is served. | weakest Needs Practice → Learning → next concept |
+| Question difficulty | same | Comes from the 70% target: strong learners get Medium/Hard, struggling learners get Easy. There is no fixed difficulty table. | fixed table per mastery status |
+| Recovery after a wrong answer | `recovery_engine.get_recovery_activity` → `/answer` | Starts when readiness < 70%. Serves the question predicted closest to **85%** success, and attaches the hint when that question is still predicted < 80%. | accuracy < 50% or last two answers wrong |
+| Concepts that need practice | `weak_concept_detector.get_weak_concepts` → `/weak-concepts`, dashboards, quiz results | Practised concepts with readiness < **0.80**, least ready first | Needs Practice / Learning by accuracy |
+| Mastery estimate | `/mastery/{student}/{concept}` | Adds `predicted_readiness` beside the accuracy-based mastery | accuracy only |
+
+**Cold start.** A learner with no history is introduced to the first concept in curriculum order,
+with an Easy question. The model still ranks among the Easy questions, and personalisation starts
+from the first answer.
+
+**Kept unchanged.** The accuracy-based mastery status (80% / 50%) is still computed and shown
+everywhere (badges, progress, teacher views), so existing screens and records are unaffected.
+Weak-concept items keep all their fields and add `predicted_readiness`.
+
+**API additions (no fields removed).** `recommendation` (engine, model version, data source,
+`cold_start`, `concept_readiness`, `predicted_success`) appears in `/next-question`, in the
+`/answer` next activity (recovery included) and in session starts. `predicted_readiness` appears
+in `/mastery` and `/weak-concepts`. `GET /ml/status` reports the engine, algorithm, dataset label
+and test metrics. When the fallback runs, `recommendation.engine` is `"rules"` and includes a
+`fallback_reason`.
+
+**Loading and safety.** The model is loaded when the API starts (`main.py`) and reloaded
+automatically when the artifact file changes. If it is missing or invalid, or a prediction raises,
+the request is answered by the rule fallback; the learner never sees an error.
 
 ## Training data
 
-`train.py --source auto` uses real attempts from the `attempts` table when there are at least
-**5,000 attempts from 50 learners** (unit-test fixtures `test_*` are ignored); otherwise it uses
-the simulator in `simulate.py`.
+`train.py --source auto` trains on **real** attempts once there are at least **5,000 attempts
+from 50 learners**. Real means accounts in the `students` table; `test_*` / `e2e_*` fixtures are
+excluded. Until then it uses the simulator in `simulate.py`. Every report and artifact carries a
+`dataset_label`, so simulated data is never presented as real.
 
 The simulator gives every virtual learner a hidden ability, learning speed, forgetting rate, slip
-rate and **individual strengths/gaps per concept**; every concept and question gets a hidden
-difficulty seeded from its real label; multiple-choice questions can be guessed. Practice choices
-mix weakest-first, random and curriculum-order behaviour so the data isn't produced by one policy.
-The model never sees the hidden values, only answer history.
+rate and individual strengths and gaps per concept. Every concept and question gets a hidden
+difficulty seeded from its real label, and multiple-choice questions can be guessed. The model
+never sees the hidden values, only answer history.
 
-Shipped run: 600 simulated learners, 96,020 attempts, positive rate 71.4%. Learners (not
-attempts) were split 70/15/15 into train/validation/test so no learner appears in two splits.
-The regularisation strength C was picked on validation log loss (C = 0.03), then the model was
-refit on train+validation and evaluated **once** on the 90 held-out test learners (14,766 answers).
+Shipped run: 600 simulated learners, 98,177 answers, positive rate 71.2%. **Learners, not
+attempts,** were split 70/15/15 into train/validation/test (420/90/90), so no learner appears in two
+splits. C was chosen on validation log loss (C = 0.01). The model was then refit on train+validation
+and evaluated once on the 90 held-out test learners (14,119 answers). Training is seeded and
+reproducible: two runs give identical weights.
 
-## Evaluation (held-out simulated learners)
+## Evaluation: held-out simulated learners
 
-| Model | AUC | Log loss | Brier | Accuracy | ECE |
-|---|---|---|---|---|---|
-| **Logistic regression (deployed)** | **0.764** | **0.512** | **0.168** | **0.757** | **0.017** |
-| Gradient boosting (comparison only) | 0.765 | 0.509 | 0.167 | 0.759 | 0.006 |
-| Old rule signal (concept accuracy so far) | 0.673 | 0.614 | 0.213 | 0.678 | 0.129 |
-| Question difficulty/type only | 0.644 | 0.582 | 0.197 | 0.709 | 0.023 |
-| Global average | 0.500 | 0.611 | 0.210 | 0.700 | 0.017 |
+Classification threshold 0.5; positive class = "answers correctly".
 
-Gradient boosting is only marginally better, so the simpler logistic regression is deployed:
-no runtime dependencies, transparent weights, well calibrated. The pure-Python inference was
-checked against scikit-learn (max difference 3e-16).
+| Model | ROC-AUC | Log loss | Brier | Accuracy | Precision | Recall | F1 | ECE |
+|---|---|---|---|---|---|---|---|---|
+| **Logistic regression (deployed)** | **0.767** | **0.517** | **0.171** | **0.747** | **0.770** | **0.904** | **0.831** | **0.016** |
+| Gradient boosting (comparison) | 0.772 | 0.512 | 0.169 | 0.755 | 0.776 | 0.906 | 0.836 | 0.007 |
+| Old rule signal (concept accuracy so far) | 0.672 | 0.620 | 0.216 | 0.668 | 0.738 | 0.802 | 0.769 | 0.125 |
+| Question difficulty/type only | 0.648 | 0.590 | 0.201 | 0.699 | 0.735 | 0.880 | 0.801 | 0.022 |
+| Global average | 0.500 | 0.622 | 0.215 | 0.689 | 0.689 | 1.000 | 0.816 | 0.027 |
 
-Largest standardised weights: overall accuracy (+0.60), practice on the concept (+0.51), concept
-population difficulty (+0.36), Hard question (−0.34), Easy question (+0.27), wrong answers on the
-concept (−0.25).
+Confusion matrix of the deployed model (test learners): TN 1,761 · FP 2,633 · FN 935 · TP 8,790.
+Most errors are false positives, because the model predicts "correct" for borderline answers in a
+dataset where 71% of answers are correct. The recommender uses the probabilities rather than
+the 0.5 cut-off, which is why calibration (ECE 0.016) matters more here than accuracy.
+
+Gradient boosting is only marginally better, so the simpler logistic regression is deployed. It
+needs no runtime dependencies, its weights are transparent, and it is well calibrated. The
+pure-Python inference matches scikit-learn (max difference < 1e-9, checked on every run).
+
+Largest standardised weights: overall accuracy (+0.54), practice on the concept (+0.42), concept
+population difficulty (+0.35), Hard question (−0.32), Easy question (+0.28), wrong answers on the
+concept (−0.15).
+
+### Real-learner check
+
+The 236 real-account answers were never used for training, so they serve as an external test:
+
+| Model | ROC-AUC (95% CI, learner bootstrap) | Log loss | Mean predicted vs observed |
+|---|---|---|---|
+| Logistic regression (deployed) | 0.53 (0.42–0.65) | 0.836 | 0.64 vs 0.41 |
+| Old rule signal | 0.56 | 0.678 | 0.47 vs 0.41 |
+
+On this data the model is no better than chance and over-predicts success. **This does not measure
+the model on children.** Inspection shows the local data is mostly automated QA traffic. 20 of 52
+accounts never answered correctly. Answers such as `zzz`, or the first multiple-choice option
+picked every time, make up about half of all answers. Every training run reports this check,
+including the count of accounts with no correct answer, so the same test becomes meaningful once
+real classroom data exists.
 
 ### Policy simulation (does it recommend better?)
 
-300 fresh simulated learners (seed not used for tuning), each given 10 practice questions in one
-lesson by each policy (same learner, same lesson; paired). Score = expected post-test score on all
-questions of that lesson.
+300 fresh simulated learners each got 10 practice questions in one lesson from each policy (same
+learner and lesson, so the comparison is paired). The score is the expected post-test score on the
+lesson's questions.
 
 | Policy | Mean learning gain | Practice success rate |
 |---|---|---|
-| **ML (deployed)** | **0.170 ± 0.006** | 66.2% |
+| **ML (deployed)** | **0.171 ± 0.006** | 66.3% |
 | Original rules | 0.164 ± 0.005 | 69.8% |
 | Random questions | 0.170 ± 0.006 | 66.4% |
 
-ML minus rules: **+0.006 ± 0.001**, better for 66% of learners. **Honest reading:** the ML policy
-beats the original rules by a small but statistically clear margin, and **ties** random selection
-in this simulation (with only ~12 questions per lesson, spreading practice widely already works
-well). The simulator does not model motivation or frustration, which is why the policy targets a
-70% success rate instead of the slightly higher-gain lower targets seen during tuning.
-
-Tuning notes: an earlier "weak concepts first" variant using the same model gained only +0.003
-over the rules; the least-ready strategy was adopted because it did clearly better. Tuning used
-simulation seed 99; the reported numbers use an untouched seed.
+ML minus rules: **+0.007 ± 0.001**, better for 67% of learners. A small but clear gain over the old
+rules in this simulation. ML ties random selection there, because with only about 12 questions per
+lesson, spreading practice widely already works well.
 
 ### Known behaviour changes vs the old rules
 
-* A learner with 3/4 correct on an easy concept may be moved on to the next concept (the model
-  judges them ready) instead of being kept on it because 75% < 80%.
-* Between two weak concepts the model may pick the one with the higher raw accuracy if that
-  concept is much harder in general (e.g. Rhyming Words), because the predicted chance of
-  success there is lower.
-* After repeated wrong answers, the existing recovery engine (easier question + hint) still runs
-  first, exactly as before.
+* A learner with 3/4 correct on an easy concept may move on to the next concept (the model judges
+  them ready) instead of staying on it because 75% < 80%.
+* A concept the model knows is hard (e.g. Rhyming Words) can stay in "practise next" after 2/2
+  correct, since two answers are too little evidence. Its mastery badge still reads "Mastered",
+  because that badge is accuracy-based.
+* Between two weak concepts, the model may rank the one with higher raw accuracy first if that
+  concept is much harder in general.
+* After a wrong answer, a learner the model still rates as ready (≥ 70%) continues with the normal
+  recommendation instead of a recovery question. A learner rated below 70% gets recovery even when
+  their accuracy is above 50%.
 
-Three assertions in `tests/test_adaptive_engine.py` and `tests/test_unit1_learning_flow.py` that
-hard-coded the old thresholds now check the ML invariant instead (the chosen concept is rated at
-most as ready as the one the rule would have picked). With the model removed they still check the
-original rule behaviour, and both modes pass.
+Tests that hard-coded the old thresholds check the ML invariant when a model is loaded and the
+original rule behaviour when it is not. Both modes pass.
 
 ## Retraining
 
 ```bash
 cd backend
 python -m pip install -r ml/requirements-train.txt
-python -m ml.train                  # auto: real data if enough, else simulated
+python -m ml.train                  # auto: real data if enough, else the simulated development dataset
 python -m ml.train --source real    # refuse to train unless enough real data exists
 ```
 
 The script only reads the database. It writes `artifacts/learner_model.json` and
-`artifacts/evaluation.json`; the running API picks up a new model file automatically. Compare the
-new `evaluation.json` with the table above before keeping a retrained model.
+`artifacts/evaluation.json`, and the running API picks up a new model file automatically. To train
+on production data, run it with `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN` set (read-only use).
+Compare the new `evaluation.json`, especially `real_data_check`, with the tables above before
+committing a retrained model.

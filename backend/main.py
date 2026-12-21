@@ -2,25 +2,40 @@
 
 Run:  uvicorn main:app --host 0.0.0.0 --port 8000   (from the backend/ folder)
 """
+import logging
 import os
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 import games_engine
 import services
-from adaptive_engine import get_next_activity
+from adaptive_engine import get_next_activity, predicted_readiness
 from content import SUBJECTS
 from database import fetch_all, fetch_dict, fetch_dicts, fetch_one
 from game_progress import get_game_attempts, save_game_attempt
 from get_question import get_question_record, to_student_payload
 from learning_session import sanitize_response, submit_answer, submit_speech_answer
 from mastery_engine import calculate_mastery
+from ml.model import get_model, model_status
 from routers import auth_routes, games, students, teacher
 from speech_to_text import speech_to_text
 from weak_concept_detector import get_weak_concepts
+
+log = logging.getLogger("learnverse")
+
+# Load the trained recommendation model once when the server (or serverless instance) starts, so the
+# first learner request does not pay for it and a missing/invalid artifact is reported immediately.
+_startup_model = get_model()
+if _startup_model is None:
+    log.warning("ML model not loaded (%s); adaptive learning uses the rule fallback.", model_status()["error"])
+else:
+    log.info("ML model %s loaded (%s data).", _startup_model.version, _startup_model.data_source)
+
+STUDENT_ID = Path(..., min_length=1, max_length=64)
+MAX_EXCLUDED = 500
 
 app = FastAPI(title="SamSukh LearnVerse API", version="2.0.0",
               description="Adaptive learning, Maharashtra Board curriculum, games and teacher dashboard.")
@@ -43,11 +58,11 @@ app.include_router(games.router)
 # ----------------------------------------------------------------- models
 
 class AnswerRequest(BaseModel):
-    student_id: str = Field(..., min_length=1)
-    question_id: str = Field(..., min_length=1)
-    student_answer: str
-    lesson_id: Optional[str] = None
-    exclude: Optional[List[str]] = None
+    student_id: str = Field(..., min_length=1, max_length=64)
+    question_id: str = Field(..., min_length=1, max_length=64)
+    student_answer: str = Field(..., max_length=2000)
+    lesson_id: Optional[str] = Field(None, max_length=64)
+    exclude: Optional[List[str]] = Field(None, max_length=MAX_EXCLUDED)
     # Unique id the app creates per answer, so a retried/double-sent request is saved only once.
     client_ref: Optional[str] = Field(None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
 
@@ -100,9 +115,12 @@ def health():
 @app.get("/ml/status")
 def ml_status():
     """Which recommendation engine is active (trained ML model or rule fallback)."""
-    from ml.model import model_status
     status = model_status()
-    return {**status, "engine": "ml" if status["loaded"] else "rules"}
+    model = get_model()
+    return {**status, "engine": "ml" if status["loaded"] else "rules",
+            "algorithm": model.algorithm if model else None,
+            "dataset_label": model.dataset_label if model else None,
+            "test_metrics": model.test_metrics if model else None}
 
 
 @app.get("/subjects")
@@ -170,9 +188,12 @@ def question(question_id: str):
 
 
 @app.get("/next-question/{student_id}")
-def next_question(student_id: str, lesson_id: Optional[str] = None, subject: Optional[str] = None,
-                  exclude: Optional[str] = None):
-    excluded = [e for e in (exclude or "").split(",") if e]
+def next_question(student_id: str = STUDENT_ID, lesson_id: Optional[str] = Query(None, max_length=64),
+                  subject: Optional[str] = Query(None, max_length=40),
+                  exclude: Optional[str] = Query(None, max_length=20000)):
+    excluded = [e.strip() for e in (exclude or "").split(",") if e.strip()]
+    if len(excluded) > MAX_EXCLUDED:
+        raise HTTPException(status_code=422, detail=f"exclude may list at most {MAX_EXCLUDED} questions.")
     activity = get_next_activity(student_id, lesson_id=lesson_id, subject=subject, exclude=excluded)
     return sanitize_response({
         "student_id": student_id,
@@ -196,14 +217,17 @@ def answer(body: AnswerRequest):
 
 
 @app.get("/mastery/{student_id}/{concept_id}")
-def mastery(student_id: str, concept_id: str):
+def mastery(student_id: str = STUDENT_ID, concept_id: str = Path(..., min_length=1, max_length=64)):
     if not fetch_dict("SELECT 1 AS x FROM concepts WHERE concept_id = ?", (concept_id,)):
         raise HTTPException(status_code=404, detail="Concept not found.")
-    return calculate_mastery(student_id, concept_id)
+    # Accuracy-based mastery (unchanged) plus the model's estimate that the learner can now answer a
+    # typical question of this concept (None when no model is loaded).
+    return {**calculate_mastery(student_id, concept_id),
+            "predicted_readiness": predicted_readiness(student_id, concept_id)}
 
 
 @app.get("/weak-concepts/{student_id}")
-def weak_concepts(student_id: str):
+def weak_concepts(student_id: str = STUDENT_ID):
     return {"student_id": student_id, "weak_concepts": get_weak_concepts(student_id)}
 
 
@@ -218,7 +242,7 @@ def speech_answer(body: SpeechAnswerRequest):
 
 
 @app.get("/dashboard-summary/{student_id}")
-def dashboard_summary(student_id: str):
+def dashboard_summary(student_id: str = STUDENT_ID):
     # Same rule as /students/{id}/performance: practice answers + homework/quiz/test questions, each counted once.
     correct, total = services.accuracy_totals([student_id])[student_id]
     weak = get_weak_concepts(student_id)

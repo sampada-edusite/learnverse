@@ -5,7 +5,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from main import app
-from database import fetch_one, fetch_all
+from database import execute_commit, fetch_one, fetch_all
 
 client = TestClient(app)
 
@@ -28,6 +28,8 @@ class EndToEndIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.student_id = "e2e_integration_student_999"
+        # Flow 1 needs a brand-new student: clear attempts left by an earlier run.
+        execute_commit("DELETE FROM attempts WHERE student_id = ?", (cls.student_id,))
         
         # Discover a valid question and expected answer dynamically from the DB for testing
         row = fetch_one("SELECT question_id, concept_id, expected_answer FROM questions LIMIT 1")
@@ -39,6 +41,10 @@ class EndToEndIntegrationTest(unittest.TestCase):
             cls.valid_question_id = "Q1_C1"
             cls.valid_concept_id = "C1"
             cls.valid_expected_answer = "grin"
+
+    @classmethod
+    def tearDownClass(cls):
+        execute_commit("DELETE FROM attempts WHERE student_id = ?", (cls.student_id,))
 
     # TEST FLOW 1 — NEW STUDENT
     def test_flow_1_new_student(self):

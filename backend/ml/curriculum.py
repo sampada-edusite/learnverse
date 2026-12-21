@@ -57,6 +57,19 @@ def load_concepts(refresh=False):
     return _cache["concepts"]
 
 
+FIXTURE_PREFIXES = ("test_", "e2e_")
+
+
+def is_fixture_student(student_id):
+    """Ids created by unit / end-to-end tests; never treated as real learners."""
+    return str(student_id).startswith(FIXTURE_PREFIXES)
+
+
+def load_registered_students():
+    """Ids of learners with a real account (the students table)."""
+    return {r["student_id"] for r in fetch_dicts("SELECT student_id FROM students")}
+
+
 def load_attempts(student_id=None):
     """Attempt history in time order (optionally for one learner)."""
     sql = "SELECT student_id, question_id, is_correct, attempt_time FROM attempts"
@@ -66,3 +79,30 @@ def load_attempts(student_id=None):
         params.append(student_id)
     sql += " ORDER BY student_id, attempt_time, attempt_id"
     return fetch_dicts(sql, params)
+
+
+def concept_with_questions(concept_id):
+    """(concept metadata, its questions in curriculum order); reloads the cache for content added later."""
+    if concept_id not in load_concepts():
+        load_concepts(refresh=True)
+        load_questions(refresh=True)
+    concept = load_concepts().get(concept_id)
+    questions = sorted((q for q in load_questions().values() if q["concept_id"] == concept_id),
+                       key=lambda q: (q["sort_order"], q["question_id"]))
+    return concept, questions
+
+
+def load_learner_state(student_id):
+    """Replay a learner's stored attempts (oldest first) into the model's running state."""
+    from .features import LearnerState, parse_time
+
+    attempts = load_attempts(student_id)
+    questions = load_questions()
+    if any(r["question_id"] not in questions for r in attempts):
+        questions = load_questions(refresh=True)
+    state = LearnerState()
+    for row in attempts:
+        meta = questions.get(row["question_id"])
+        if meta:
+            state.update(meta, row["is_correct"], when=parse_time(row["attempt_time"]))
+    return state

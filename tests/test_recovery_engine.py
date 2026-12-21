@@ -2,8 +2,22 @@ import os, sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'backend')))
 import sqlite3
 import sys
+import time
 from recovery_engine import get_recovery_activity
 from mastery_engine import DB_NAME
+from ml.curriculum import concept_with_questions, load_learner_state
+from ml.model import get_model
+from ml.recommender import HINT_BELOW, RECOVERY_TARGET, TARGET_SUCCESS
+
+ML = get_model() is not None  # with a model the ML decision is checked, otherwise the original rules
+
+
+def best_ml_question(student_id, concept_id):
+    """The question the model rates closest to RECOVERY_TARGET among questions the learner has not seen."""
+    model, state = get_model(), load_learner_state(student_id)
+    _, questions = concept_with_questions(concept_id)
+    pool = [q for q in questions if q["question_id"] not in state.questions] or questions
+    return min(pool, key=lambda q: abs(model.predict(state, q, now=time.time()) - RECOVERY_TARGET))["question_id"]
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -103,7 +117,11 @@ def run_tests():
         res1 = get_recovery_activity("test_rec_np", "C2")
         print(f"Recovery Needed: {res1['recovery_needed']} | Reason: {res1['reason']}")
         assert res1["recovery_needed"] is True, "Expected recovery_needed = True for Needs Practice concept"
-        assert "below the mastery threshold" in res1["reason"] or "repeated incorrect" in res1["reason"]
+        if ML:
+            assert res1["recommendation"]["engine"] == "ml"
+            assert res1["recommendation"]["concept_readiness"] < TARGET_SUCCESS
+        else:
+            assert "below the mastery threshold" in res1["reason"] or "repeated incorrect" in res1["reason"]
         print("✅ PASS: Correctly identified recovery needed for Needs Practice concept.")
 
         # TEST 2: Student with repeated incorrect attempts
@@ -111,7 +129,12 @@ def run_tests():
         res2 = get_recovery_activity("test_rec_repeat", "C4")
         print(f"Recovery Needed: {res2['recovery_needed']} | Type: {res2.get('recovery_type')} | Reason: {res2['reason']}")
         assert res2["recovery_needed"] is True, "Expected recovery_needed = True for repeated failures"
-        assert res2["recovery_type"] == "hint_support", f"Expected recovery_type 'hint_support', got '{res2.get('recovery_type')}'"
+        if ML:
+            # The model attaches the hint when even the best-suited question is predicted to be hard.
+            expected = "hint_support" if res2["recommendation"]["predicted_success"] < HINT_BELOW else "easier_question"
+            assert res2["recovery_type"] == expected, res2
+        else:
+            assert res2["recovery_type"] == "hint_support", f"Expected recovery_type 'hint_support', got '{res2.get('recovery_type')}'"
         print("✅ PASS: Correctly triggered Level 2 hint_support recovery for repeated failures.")
 
         # TEST 3: Student with no attempts
@@ -132,7 +155,11 @@ def run_tests():
         # TEST 5: Recovery selects an Easy question when available
         print("\n--- TEST 5: Recovery selects an Easy question ---")
         assert res1["question"] is not None
-        assert res1["question"]["difficulty"] == "Easy", f"Expected Easy question, got {res1['question']['difficulty']}"
+        if ML:
+            # The question the model expects the learner is most likely to manage (aiming at RECOVERY_TARGET).
+            assert res1["question"]["question_id"] == best_ml_question("test_rec_np", "C2"), res1["question"]
+        else:
+            assert res1["question"]["difficulty"] == "Easy", f"Expected Easy question, got {res1['question']['difficulty']}"
         print("✅ PASS: Recovery question selected has Easy difficulty.")
 
         # TEST 6: Selected question belongs to requested concept

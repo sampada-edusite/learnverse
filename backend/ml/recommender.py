@@ -24,6 +24,15 @@ The legacy "weak_first" strategy (finish weak concepts before new ones, using mo
 is kept for comparison. In the offline policy simulation least_ready gave a clearly larger
 learning gain than both weak_first and the original rule engine; see ml/README.md.
 
+Two more decisions are model-driven in the same way:
+
+* recovery after a wrong answer (`choose_recovery`): recovery starts when the learner's predicted
+  readiness for the concept is below TARGET_SUCCESS; the question served is the one whose
+  predicted success is closest to RECOVERY_TARGET (an easier, confidence-building step), and the
+  hint is attached when even that question is predicted below HINT_BELOW.
+* concepts that need more practice (`rank_weak_concepts`): practised concepts whose predicted
+  readiness is below MASTERY_READINESS, least ready first.
+
 `choose_activity` is pure (no database access) so the same code runs in the API and in the
 offline policy simulation in `ml/train.py`.
 """
@@ -34,6 +43,8 @@ from .features import reference_question
 TARGET_SUCCESS = 0.70
 MASTERY_READINESS = 0.80
 FRONTIER_NEW = 1
+RECOVERY_TARGET = 0.85
+HINT_BELOW = 0.80
 
 
 def concept_readiness(model, state, concept_meta, now=None):
@@ -76,17 +87,11 @@ def choose_activity(model, state, concepts, questions_by_concept, exclude=None, 
         candidates = [q for q in questions_by_concept.get(cid, ()) if q["question_id"] not in exclude]
         if not candidates:
             continue
-        unseen = [q for q in candidates if q["question_id"] not in state.questions]
-        pool = unseen or candidates
         if kind == "introduce":
             # Cold start: with no history the model cannot personalise yet, so a child's very
             # first question is always an Easy one (the model still ranks among them).
-            pool = [q for q in pool if q.get("difficulty") == "Easy"] or pool
-        scored = []
-        for q in pool:
-            p = model.predict(state, q, now=now)
-            scored.append((abs(p - TARGET_SUCCESS), q.get("sort_order", 0), q["question_id"], p, q))
-        _, _, _, p, best = min(scored, key=lambda s: s[:3])
+            candidates = [q for q in candidates if q.get("difficulty") == "Easy"] or candidates
+        best, p = _pick_question(model, state, candidates, TARGET_SUCCESS, now=now)
         return {
             "concept_id": cid,
             "kind": kind,
@@ -97,3 +102,41 @@ def choose_activity(model, state, concepts, questions_by_concept, exclude=None, 
             "any_attempted": bool(attempted),
         }
     return None
+
+
+def _pick_question(model, state, questions, target, exclude=None, now=None):
+    """Unseen question (else any) whose predicted success is closest to `target`; (question, p)."""
+    exclude = set(exclude or ())
+    candidates = [q for q in questions if q["question_id"] not in exclude]
+    if not candidates:
+        return None, None
+    pool = [q for q in candidates if q["question_id"] not in state.questions] or candidates
+    scored = [(abs(p - target), -p, q.get("sort_order", 0), q["question_id"], p, q)
+              for q in pool for p in (model.predict(state, q, now=now),)]
+    best = min(scored, key=lambda s: s[:4])
+    return best[5], best[4]
+
+
+def choose_recovery(model, state, concept_meta, questions, exclude=None, now=None):
+    """Decide whether a learner who just answered wrongly needs scaffolded recovery on a concept.
+
+    Returns {"needed", "readiness", "question", "predicted_success", "recovery_type"}.
+    """
+    readiness = concept_readiness(model, state, concept_meta, now)
+    out = {"needed": readiness < TARGET_SUCCESS, "readiness": readiness, "question": None,
+           "predicted_success": None, "recovery_type": None}
+    if not out["needed"]:
+        return out
+    question, p = _pick_question(model, state, questions, RECOVERY_TARGET, exclude=exclude, now=now)
+    if question is not None:
+        out.update(question=question, predicted_success=p,
+                   recovery_type="hint_support" if p < HINT_BELOW else "easier_question")
+    return out
+
+
+def rank_weak_concepts(model, state, concepts, now=None):
+    """[(concept_meta, readiness)] for practised concepts the model rates below MASTERY_READINESS."""
+    rated = [(c, concept_readiness(model, state, c, now)) for c in concepts
+             if state.concept_attempts(c["concept_id"]) > 0]
+    weak = [(c, r) for c, r in rated if r < MASTERY_READINESS]
+    return sorted(weak, key=lambda cr: (cr[1], cr[0].get("sort_order") or 0))
