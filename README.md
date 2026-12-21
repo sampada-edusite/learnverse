@@ -113,6 +113,11 @@ app calls `https://<your-domain>/api/...` automatically, so no API URL setting i
 4. Deploy (push to the connected branch). Check `https://<your-domain>/api/health`: it must show
    `"backend": "turso", "persistent": true`.
 
+**Region:** the API function must run in the same region as the Turso database, because every
+query is a network round trip (and the libsql driver blocks the Python process while it waits).
+The production database is in AWS us-east-1, so `vercel.json` uses `iad1`. If the database is ever
+recreated in Mumbai (`aws-ap-south-1`), switch `regions` back to `bom1`.
+
 Serverless instances do not share files, so a SQLite file on Vercel is not permanent: an account
 saved on one instance is missing on the next, and gone after a restart. Without the Turso variables
 the API therefore refuses to save (HTTP 503 with an explanation) instead of pretending it worked.

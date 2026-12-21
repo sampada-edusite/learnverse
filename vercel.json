@@ -4,7 +4,7 @@
   "installCommand": "cd frontend/mobile && npm ci",
   "buildCommand": "cd frontend/mobile && npx expo export --platform web --output-dir ../../dist",
   "outputDirectory": "dist",
-  "regions": ["bom1"],
+  "regions": ["iad1"],
   "functions": {
     "api/index.py": { "includeFiles": "backend/**", "maxDuration": 60 }
   },
