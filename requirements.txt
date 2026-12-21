@@ -1,0 +1,2 @@
+# Python dependencies for the Vercel deployment (api/index.py runs the backend).
+-r backend/requirements.txt

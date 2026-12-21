@@ -15,7 +15,11 @@ import threading
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_NAME = os.environ.get("LEARNVERSE_DB", os.path.join(BASE_DIR, "learnverse.db"))
+ON_SERVERLESS = bool(os.environ.get("VERCEL"))
+# On Vercel the deployment folder is read-only and every instance has its own short-lived /tmp, so a
+# SQLite file there is only a scratch copy (see storage_info / writes_blocked_reason).
+_DEFAULT_DB = "/tmp/learnverse.db" if ON_SERVERLESS else os.path.join(BASE_DIR, "learnverse.db")
+DB_NAME = os.environ.get("LEARNVERSE_DB", _DEFAULT_DB)
 REMOTE_DB_URL = (os.environ.get("TURSO_DATABASE_URL") or os.environ.get("LIBSQL_URL") or "").strip()
 REMOTE_DB_TOKEN = (os.environ.get("TURSO_AUTH_TOKEN") or os.environ.get("LIBSQL_AUTH_TOKEN") or "").strip()
 USE_REMOTE_DB = bool(REMOTE_DB_URL and REMOTE_DB_TOKEN)
@@ -26,14 +30,30 @@ def storage_info():
     if USE_REMOTE_DB:
         host = REMOTE_DB_URL.split("://", 1)[-1].split("/", 1)[0]
         return {"backend": "turso", "persistent": True, "host": host}
-    persistent = not DB_NAME.startswith(("/tmp", "\tmp")) and not os.environ.get("VERCEL")
+    persistent = not DB_NAME.startswith(("/tmp", "\\tmp")) and not ON_SERVERLESS
     info = {"backend": "sqlite", "persistent": persistent, "path": os.path.basename(DB_NAME)}
     if not persistent:
         # Serverless instances each get their own temporary copy of this file: accounts and progress
         # saved on one instance are missing on the others and are lost when an instance restarts.
         info["warning"] = ("Temporary storage: set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN so every server "
                            "instance shares one permanent database.")
+        info["writes_blocked"] = writes_blocked_reason() is not None
     return info
+
+
+def writes_blocked_reason():
+    """Why saving must be refused, or None.
+
+    On a serverless host without the shared database, an account or result saved now would be missing
+    on the next request served by another instance and gone after a restart: "Account does not exist"
+    after registering, "Your session has expired" right after logging in, vanished homework and scores.
+    Refusing the write is honest; pretending it worked is not. LEARNVERSE_ALLOW_TEMP_STORAGE=1 lifts
+    this for throw-away preview deployments.
+    """
+    if USE_REMOTE_DB or not ON_SERVERLESS or os.environ.get("LEARNVERSE_ALLOW_TEMP_STORAGE") == "1":
+        return None
+    return ("The server's permanent database is not configured (TURSO_DATABASE_URL / TURSO_AUTH_TOKEN), "
+            "so nothing can be saved safely right now. Please contact the school administrator.")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (

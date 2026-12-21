@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BackHandler, Platform, SafeAreaView, StatusBar, StyleSheet } from 'react-native';
 import { flushOutbox, initApiUrl } from './src/config/api';
-import { Assignment, Student, StudentApi, Teacher, TeacherAuthApi } from './src/config/platformApi';
+import { Assignment, Student, StudentApi, Teacher, TeacherAuthApi, setUnauthorizedHandler } from './src/config/platformApi';
 import { Session, clearSession, loadSession, saveSession } from './src/state/session';
 import { Colors } from './src/theme/colors';
 import { Button, EmptyState, LoadingState, ScreenTransition } from './src/ui';
@@ -72,6 +72,20 @@ export default function App() {
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
   }, []);
+
+  // A teacher request rejected with 401 (token expired or revoked) on any screen: back to teacher login.
+  const sessionRef = useRef<Session | null>(null);
+  sessionRef.current = session;
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (sessionRef.current?.role !== 'teacher') return; // e.g. a logout request finishing after logout
+      sessionRef.current = null;
+      clearSession();
+      setSession(null);
+      reset({ name: 'teacherAuth' });
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [reset]);
 
   // Restore a saved session and refresh it from the server when possible.
   useEffect(() => {

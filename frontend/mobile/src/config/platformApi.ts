@@ -12,6 +12,14 @@ export class ApiError extends Error {
   }
 }
 
+// Called when a request made with a teacher token is rejected (token expired or revoked). App.tsx
+// registers it to clear the saved session and return to the login screen from whichever screen
+// made the request (Homework, Quizzes, Students...), instead of leaving an error on screen.
+let unauthorizedHandler: (() => void) | null = null;
+export const setUnauthorizedHandler = (fn: (() => void) | null) => {
+  unauthorizedHandler = fn;
+};
+
 const NETWORK_MESSAGE =
   "Can't reach the LearnVerse server. Check that the backend is running and the server address in Settings is correct.";
 
@@ -55,6 +63,7 @@ export async function apiRequest<T = any>(
     } catch {
       data = null;
     }
+    if (res.status === 401 && opts.token && unauthorizedHandler) unauthorizedHandler();
     if (!res.ok) {
       let msg = `Request failed (HTTP ${res.status})`;
       const detail = data?.detail;

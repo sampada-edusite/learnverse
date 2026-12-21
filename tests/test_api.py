@@ -188,6 +188,58 @@ class TestFastAPIBackend(unittest.TestCase):
             assert_no_expected_answer(data, f"{method} {url}")
 
 
+class TestDeploymentStorage(unittest.TestCase):
+    """Serverless deployments must never pretend to save data they would lose."""
+
+    def _client_with(self, serverless, remote, allow=None):
+        from unittest import mock
+        import database
+        env = {"LEARNVERSE_ALLOW_TEMP_STORAGE": allow} if allow else {}
+        patches = [mock.patch.object(database, "ON_SERVERLESS", serverless),
+                   mock.patch.object(database, "USE_REMOTE_DB", remote),
+                   mock.patch.dict(os.environ, env)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return TestClient(app)
+
+    def test_serverless_without_shared_db_refuses_writes(self):
+        client = self._client_with(serverless=True, remote=False)
+        r = client.post("/students/login", json={"name": "Nobody Here", "parent_mobile": "9000000001"},
+                        headers={"Origin": "https://example.org"})
+        self.assertEqual(r.status_code, 503)
+        self.assertIn("permanent database", r.json()["detail"])
+        self.assertEqual(r.headers.get("access-control-allow-origin"), "*")  # the app can read the message
+        self.assertEqual(client.get("/lessons").status_code, 200)            # reading still works
+        self.assertTrue(client.get("/health").json()["storage"]["writes_blocked"])
+
+    def test_shared_db_or_local_or_opt_out_allows_writes(self):
+        from unittest import mock
+        import database
+        with mock.patch.object(database, "ON_SERVERLESS", True), mock.patch.object(database, "USE_REMOTE_DB", True):
+            self.assertIsNone(database.writes_blocked_reason())  # Turso configured: saving is safe
+        for kwargs in ({"serverless": False, "remote": False}, {"serverless": True, "remote": False, "allow": "1"}):
+            with self.subTest(**kwargs):
+                client = self._client_with(**kwargs)
+                r = client.post("/students/login", json={"name": "Nobody Here", "parent_mobile": "9000000001"})
+                self.assertEqual(r.status_code, 404)  # reached the real handler
+
+
+class TestVercelEntry(unittest.TestCase):
+    """/api/index.py serves the same backend under /api for the single-domain Vercel deployment."""
+
+    def test_api_prefix(self):
+        import importlib.util
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        spec = importlib.util.spec_from_file_location("vercel_index", os.path.join(root, "api", "index.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        client = TestClient(module.app)
+        self.assertEqual(client.get("/api/health").json()["status"], "ok")
+        self.assertEqual(client.get("/api/lessons/1.1").status_code, 200)
+        self.assertEqual(client.get("/api/auth/teacher/me").status_code, 401)
+
+
 if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")

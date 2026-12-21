@@ -24,10 +24,21 @@ export const getBundlerHost = (): string | null => {
 // Unset = previous behaviour. A URL saved in the in-app Server settings always wins.
 const CONFIGURED_API_URL = (process.env.EXPO_PUBLIC_API_URL || '').trim().replace(/\/+$/, '');
 
-// Default URL: configured URL, else auto-detect computer IP from Metro scriptURL, else platform fallback
+// The hosted web app (Vercel) serves the API under /api on its own domain (see /vercel.json and
+// /api/index.py). On localhost the developer's backend on port 8000 is used as before.
+const hostedWebApiUrl = (): string => {
+  if (Platform.OS !== 'web' || typeof window === 'undefined' || !window.location) return '';
+  const { hostname, origin } = window.location;
+  if (!hostname || hostname === 'localhost' || hostname === '127.0.0.1' || /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(hostname)) return '';
+  return `${origin}/api`;
+};
+
+// Default URL: configured URL, else same-domain API on the hosted web app, else auto-detect computer IP
+// from Metro scriptURL, else platform fallback
 const detectedHost = getBundlerHost();
-let currentApiUrl = CONFIGURED_API_URL
-  ? CONFIGURED_API_URL
+const HOSTED_API_URL = CONFIGURED_API_URL || hostedWebApiUrl();
+let currentApiUrl = HOSTED_API_URL
+  ? HOSTED_API_URL
   : detectedHost
   ? `http://${detectedHost}:8000`
   : Platform.OS === 'android'
@@ -39,7 +50,7 @@ export const initApiUrl = async (): Promise<string> => {
     const saved = await AsyncStorage.getItem(STORAGE_KEY_API_URL);
     if (saved && saved.trim()) {
       currentApiUrl = saved.trim();
-    } else if (!CONFIGURED_API_URL) {
+    } else if (!HOSTED_API_URL) {
       const host = getBundlerHost();
       if (host) {
         currentApiUrl = `http://${host}:8000`;

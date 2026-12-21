@@ -6,15 +6,16 @@ import logging
 import os
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Path, Query
+from fastapi import FastAPI, HTTPException, Path, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 import games_engine
 import services
 from adaptive_engine import get_next_activity, predicted_readiness
 from content import SUBJECTS
-from database import fetch_all, fetch_dict, fetch_dicts, fetch_one
+from database import fetch_all, fetch_dict, fetch_dicts, fetch_one, storage_info, writes_blocked_reason
 from game_progress import get_game_attempts, save_game_attempt
 from get_question import get_question_record, to_student_payload
 from learning_session import sanitize_response, submit_answer, submit_speech_answer
@@ -40,6 +41,21 @@ MAX_EXCLUDED = 500
 app = FastAPI(title="SamSukh LearnVerse API", version="2.0.0",
               description="Adaptive learning, Maharashtra Board curriculum, games and teacher dashboard.")
 
+if not storage_info().get("persistent", True):
+    log.warning("Storage is temporary: %s", storage_info().get("warning"))
+
+
+@app.middleware("http")
+async def refuse_unsaveable_writes(request: Request, call_next):
+    """Never report success for data that a serverless instance without the shared database would lose."""
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        reason = writes_blocked_reason()
+        if reason:
+            return JSONResponse({"detail": reason}, status_code=503)
+    return await call_next(request)
+
+
+# Added last so it is the outermost layer: error responses (including the 503 above) keep CORS headers.
 _origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
@@ -108,7 +124,6 @@ class GameAttemptRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    from database import storage_info
     return {"status": "ok", "service": "SamSukh LearnVerse API", "version": app.version, "storage": storage_info()}
 
 
